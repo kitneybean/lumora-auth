@@ -1,3 +1,4 @@
+using Lumora.Shared.Packs;
 using System.IO.Compression;
 using System.Text.Json;
 using Lumora.Auth.Core.Builds;
@@ -14,6 +15,12 @@ public sealed class BuildService(
     IDbContextFactory<LumoraDbContext> dbFactory, BuildFileStore store, TimeProvider time,
     IHttpClientFactory httpFactory, Microsoft.Extensions.Caching.Memory.IMemoryCache cache, Agents.AgentService agents)
 {
+    private const int MaxImportFiles = 20_000;
+    private const long MaxImportEntryBytes = 1024L * 1024 * 1024;
+    private const long MaxImportTotalBytes = 2L * 1024 * 1024 * 1024;
+
+    private sealed record StagedFile(string Path, string Sha1, long Size, FileSide? Side, FileInstallMode? Mode);
+
     public sealed record BuildSummary(
         Guid Id, string Name, string MinecraftVersion, LoaderType Loader, string? LoaderVersion,
         int Revision, bool IsPublished, bool HasUnpublishedChanges, int FileCount, long TotalSize, int ServerCount);
@@ -115,26 +122,27 @@ public sealed class BuildService(
     public async Task<ImportResult> ImportArchiveAsync(Guid buildId, Stream zip, string? folder, IProgress<string>? progress, CancellationToken ct = default)
     {
         await using var archive = new ZipArchive(zip, ZipArchiveMode.Read);
+        if (archive.Entries.Count > MaxImportFiles)
+            throw new InvalidDataException($"Archive contains more than {MaxImportFiles} entries.");
+
         var notes = new List<string>();
         var files = new List<(ZipArchiveEntry Entry, string Path, FileSide? Side)>();
         var skipped = new List<string>();
         int added = 0, updated = 0;
-        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        MrpackIndex? mrpackImport = null;
+        CurseForgeManifest? curseImport = null;
 
         var entries = archive.Entries.Where(e => !e.FullName.EndsWith('/')).ToList();
         if (MrpackIndex.Read(archive) is { } mrpack && folder is null)
         {
-            notes.Add(await ApplyVersionsAsync(db, buildId, mrpack.Name, mrpack.MinecraftVersion, mrpack.Loader, ct));
-            var downloaded = await DownloadMrpackFilesAsync(db, buildId, mrpack, progress, skipped, ct);
-            added += downloaded.Added;
-            updated += downloaded.Updated;
+            mrpackImport = mrpack;
             AddOverrides(entries, "overrides/", null, files);
             AddOverrides(entries, "client-overrides/", FileSide.Client, files);
             AddOverrides(entries, "server-overrides/", FileSide.Server, files);
         }
         else if (CurseForgeManifest.Read(archive) is { } curse && folder is null)
         {
-            notes.Add(await ApplyVersionsAsync(db, buildId, curse.Name, curse.Minecraft.Version, curse.Loader, ct));
+            curseImport = curse;
             AddOverrides(entries, (curse.Overrides ?? "overrides").TrimEnd('/') + "/", null, files);
             if (curse.Files is { Count: > 0 } mods)
                 notes.Add($"В экспорте CurseForge моды записаны только номерами ({mods.Count} шт.) — скачать их без ключа CurseForge нельзя. " +
@@ -155,6 +163,11 @@ public sealed class BuildService(
             }
         }
 
+        EnsureImportBudget(files, mrpackImport?.Files);
+        var staged = mrpackImport is null
+            ? new List<StagedFile>()
+            : await DownloadMrpackFilesAsync(mrpackImport, progress, skipped, ct);
+
         var i = 0;
         foreach (var (entry, raw, side) in files)
         {
@@ -167,14 +180,48 @@ public sealed class BuildService(
             if (++i % 25 == 0)
                 progress?.Report($"Распаковываю файлы: {i} из {files.Count}…");
             await using var stream = await entry.OpenAsync(ct);
-            var (sha1, size) = await store.SaveAsync(stream, ct);
-            if (await UpsertAsync(db, buildId, path, sha1, size, ct, side))
+            var (sha1, size) = await store.SaveAsync(stream, ct, MaxImportEntryBytes);
+            if (size != entry.Length)
+                throw new InvalidDataException($"Archive entry '{entry.FullName}' did not match its declared size.");
+            staged.Add(new StagedFile(path, sha1, size, side, null));
+        }
+
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (mrpackImport is not null)
+            notes.Add(await ApplyVersionsAsync(db, buildId, mrpackImport.Name, mrpackImport.MinecraftVersion, mrpackImport.Loader, ct));
+        else if (curseImport is not null)
+            notes.Add(await ApplyVersionsAsync(db, buildId, curseImport.Name, curseImport.Minecraft.Version, curseImport.Loader, ct));
+
+        foreach (var file in staged)
+        {
+            if (await UpsertAsync(db, buildId, file.Path, file.Sha1, file.Size, ct, file.Side, file.Mode))
                 added++;
             else
                 updated++;
         }
         await TouchAsync(db, buildId, ct);
+        await transaction.CommitAsync(ct);
         return new ImportResult(added, updated, skipped, notes);
+    }
+
+    private static void EnsureImportBudget(
+        IReadOnlyList<(ZipArchiveEntry Entry, string Path, FileSide? Side)> entries,
+        IReadOnlyList<MrpackFile>? downloads)
+    {
+        var downloadFiles = downloads ?? [];
+        if (entries.Count + downloadFiles.Count > MaxImportFiles)
+            throw new InvalidDataException($"Import contains more than {MaxImportFiles} files.");
+
+        long total = 0;
+        foreach (var size in entries.Select(file => file.Entry.Length).Concat(downloadFiles.Select(file => file.FileSize)))
+        {
+            if (size < 0 || size > MaxImportEntryBytes)
+                throw new InvalidDataException($"An imported file exceeds the {MaxImportEntryBytes}-byte per-file limit.");
+            if (size > MaxImportTotalBytes - total)
+                throw new InvalidDataException($"Import exceeds the {MaxImportTotalBytes}-byte total uncompressed limit.");
+            total += size;
+        }
     }
 
     private static void AddOverrides(List<ZipArchiveEntry> entries, string prefix, FileSide? side, List<(ZipArchiveEntry, string, FileSide?)> target)
@@ -196,7 +243,7 @@ public sealed class BuildService(
                + (loader.Loader is LoaderType.Forge or LoaderType.Fabric ? " Внимание: лаунчер пока умеет ставить только NeoForge и Vanilla." : "");
     }
 
-    private async Task<(int Added, int Updated)> DownloadMrpackFilesAsync(LumoraDbContext db, Guid buildId, MrpackIndex index,
+    private async Task<List<StagedFile>> DownloadMrpackFilesAsync(MrpackIndex index,
         IProgress<string>? progress, List<string> skipped, CancellationToken ct)
     {
         var http = httpFactory.CreateClient(nameof(BuildService));
@@ -207,18 +254,25 @@ public sealed class BuildService(
             await gate.WaitAsync(ct);
             try
             {
+                var path = BuildPath.Normalize(file.Path);
+                if (path is null)
+                    return (Staged: (StagedFile?)null, Error: file.Path);
                 if (file.SafeDownloadUrl is not { } url)
-                    return (file, (string?)null, 0L, $"{file.Path} (нет разрешённой ссылки на скачивание)");
+                    return (Staged: (StagedFile?)null, Error: $"{file.Path} (нет разрешённой ссылки на скачивание)");
                 await using var stream = await http.GetStreamAsync(url, ct);
-                var (sha1, size) = await store.SaveAsync(stream, ct);
-                if (file.Hashes.TryGetValue("sha1", out var expected) && !expected.Equals(sha1, StringComparison.OrdinalIgnoreCase))
-                    return (file, null, 0L, $"{file.Path} (контрольная сумма не совпала)");
+                var (sha1, size) = await store.SaveAsync(stream, ct, file.FileSize);
+                if (size != file.FileSize)
+                    return (Staged: (StagedFile?)null, Error: $"{file.Path} (размер не совпал с манифестом)");
+                if (file.Hashes is { } hashes && hashes.TryGetValue("sha1", out var expected)
+                    && !expected.Equals(sha1, StringComparison.OrdinalIgnoreCase))
+                    return (Staged: (StagedFile?)null, Error: $"{file.Path} (контрольная сумма не совпала)");
                 progress?.Report($"Скачиваю моды с Modrinth: {Interlocked.Increment(ref done)} из {index.Files.Count}…");
-                return (file, sha1, size, (string?)null);
+                var mode = file.OptionalOnClient ? FileInstallMode.OptionalOn : (FileInstallMode?)null;
+                return (Staged: new StagedFile(path, sha1, size, file.Side, mode), Error: (string?)null);
             }
             catch (HttpRequestException e)
             {
-                return (file, null, 0L, $"{file.Path} ({e.Message})");
+                return (Staged: (StagedFile?)null, Error: $"{file.Path} ({e.Message})");
             }
             finally
             {
@@ -226,22 +280,15 @@ public sealed class BuildService(
             }
         }));
 
-        int added = 0, updated = 0;
-        foreach (var (file, sha1, size, error) in results)
+        var staged = new List<StagedFile>();
+        foreach (var result in results)
         {
-            var path = BuildPath.Normalize(file.Path);
-            if (error is not null || sha1 is null || path is null)
-            {
-                skipped.Add(error ?? file.Path);
-                continue;
-            }
-            var mode = file.OptionalOnClient ? FileInstallMode.OptionalOn : (FileInstallMode?)null;
-            if (await UpsertAsync(db, buildId, path, sha1, size, ct, file.Side, mode))
-                added++;
-            else
-                updated++;
+            if (result.Staged is not null)
+                staged.Add(result.Staged);
+            else if (result.Error is not null)
+                skipped.Add(result.Error);
         }
-        return (added, updated);
+        return staged;
     }
 
     public sealed record ModReport(IReadOnlyList<ModProblem> Problems, IReadOnlyDictionary<string, ModInfo> ModsBySha1, int JarCount);

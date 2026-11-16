@@ -3,7 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Lumora.Contracts;
 
-namespace Lumora.Auth.Core.Builds;
+namespace Lumora.Shared.Packs;
 
 /// <summary>Modrinth modpack index (<c>modrinth.index.json</c> inside a .mrpack).</summary>
 public sealed record MrpackIndex(
@@ -77,6 +77,32 @@ public sealed record CurseForgeManifest(
         }
     }
 
+    /// <summary>Mods referenced by CurseForge project and file ids.</summary>
+    public IReadOnlyList<CurseForgeFileRef> FileRefs => (Files ?? [])
+        .Select(TryReadFileRef)
+        .Where(file => file is not null)
+        .Select(file => file!)
+        .ToList();
+
+    private static CurseForgeFileRef? TryReadFileRef(JsonElement file)
+    {
+        if (file.ValueKind != JsonValueKind.Object
+            || !TryGetInt32(file, "projectID", out var projectId)
+            || !TryGetInt32(file, "fileID", out var fileId))
+            return null;
+
+        var required = !file.TryGetProperty("required", out var value) || value.ValueKind != JsonValueKind.False;
+        return new CurseForgeFileRef(projectId, fileId, required);
+    }
+
+    private static bool TryGetInt32(JsonElement element, string name, out int value)
+    {
+        value = default;
+        return element.TryGetProperty(name, out var property)
+            && property.ValueKind == JsonValueKind.Number
+            && property.TryGetInt32(out value);
+    }
+
     public (LoaderType Loader, string? Version) Loader
     {
         get
@@ -130,3 +156,5 @@ public static class ZipLayout
         return "";
     }
 }
+
+public sealed record CurseForgeFileRef(int ProjectId, int FileId, bool Required);

@@ -1,6 +1,8 @@
+using Lumora.Shared.Packs;
 using System.IO.Compression;
 using System.Text;
 using Lumora.Auth.Core.Builds;
+using System.Text.Json;
 
 namespace Lumora.Auth.Tests;
 
@@ -103,4 +105,29 @@ public class ModCheckTests
     [InlineData(new[] { "readme.txt", "options.txt" }, "")]
     public void Detects_game_folder_inside_zip(string[] entries, string prefix) =>
         Assert.Equal(prefix, ZipLayout.DetectPrefix(entries));
+
+    [Fact]
+    public void CurseForge_manifest_reads_required_and_optional_mod_references()
+    {
+        using var archiveStream = new MemoryStream();
+        using (var archive = new ZipArchive(archiveStream, ZipArchiveMode.Create, leaveOpen: true))
+        using (var writer = new StreamWriter(archive.CreateEntry("manifest.json").Open(), Encoding.UTF8))
+            writer.Write("""
+            {"name":"Pack","minecraft":{"version":"1.20.1","modLoaders":[]},"files":[
+              {"projectID":10,"fileID":20},
+              {"projectID":30,"fileID":40,"required":false},
+              {"projectID":50,"fileID":60,"required":true},
+              {"projectID":"invalid","fileID":70},
+              "not a mod reference"
+            ],"overrides":"overrides"}
+            """);
+
+        archiveStream.Position = 0;
+        using var input = new ZipArchive(archiveStream, ZipArchiveMode.Read);
+        var manifest = CurseForgeManifest.Read(input);
+        Assert.NotNull(manifest);
+        Assert.Equal(
+            [(10, 20, true), (30, 40, false), (50, 60, true)],
+            manifest.FileRefs.Select(f => (f.ProjectId, f.FileId, f.Required)).ToArray());
+    }
 }

@@ -22,10 +22,19 @@ public sealed class ServerListPing : IServerStatusService
         {
             return await PingAsync(address, port, timeout.Token);
         }
-        catch (Exception e) when (e is SocketException or IOException or OperationCanceledException or JsonException or InvalidDataException)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            return ServerStatus.Unknown;
+        }
+        catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionRefused)
         {
             ct.ThrowIfCancellationRequested();
             return ServerStatus.Offline;
+        }
+        catch (Exception e) when (e is SocketException or IOException or JsonException or FormatException or InvalidOperationException)
+        {
+            ct.ThrowIfCancellationRequested();
+            return ServerStatus.Unknown;
         }
     }
 
