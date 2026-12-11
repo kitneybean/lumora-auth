@@ -72,4 +72,5 @@ jobs:
           push-to-registry: true
 
       - name: Publish staging reference
-        run: echo "Candidate image: ghcr.io/${GITHUB_REPOSITORY}@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          echo "Candidate image: ghcr.io/${GITHUB_REPOSITORY}@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
