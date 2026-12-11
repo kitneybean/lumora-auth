@@ -45,8 +45,8 @@ else
                         <DataAnnotationsValidator />
                         <div class="mb-3">
                             <label for="Input.Code" class="form-label">Код из приложения</label>
-                            <InputText @bind-Value="Input.Code" id="Input.Code" class="form-control lm-code-input" autocomplete="one-time-code" inputmode="numeric" placeholder="000 000" />
-                            <ValidationMessage For="() => Input.Code" class="text-danger" />
+                            <InputText @bind-Value="Input.Code" id="Input.Code" class="form-control lm-code-input" autocomplete="one-time-code" inputmode="numeric" aria-required="true" aria-describedby="enable-2fa-code-error" placeholder="000 000" />
+                            <FieldValidationMessage For="() => Input.Code" Id="enable-2fa-code-error" />
                         </div>
                         <button type="submit" class="btn btn-primary">Подключить</button>
                         <ValidationSummary class="text-danger mt-2" role="alert" />
@@ -169,7 +169,7 @@ else
 
     private sealed class InputModel
     {
-        [Required]
+        [Required(ErrorMessage = "Введите код из приложения.")]
         [StringLength(7, ErrorMessage = "{0}: от {2} до {1} символов.", MinimumLength = 6)]
         [DataType(DataType.Text)]
         [Display(Name = "Код")]

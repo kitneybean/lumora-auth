@@ -9,6 +9,8 @@ namespace Lumora.Contracts;
 public static class AgentMethods
 {
     public const string ApplyConfig = "ApplyConfig";
+    public const string UpdateAgent = "UpdateAgent";
+    public const string UpdateWindowsAgent = "UpdateWindowsAgent";
     public const string RemoveServer = "RemoveServer";
     public const string Install = "Install";
     public const string Start = "Start";
@@ -24,7 +26,15 @@ public static class AgentMethods
     public const string CreateBackup = "CreateBackup";
     public const string RestoreBackup = "RestoreBackup";
     public const string DeleteBackup = "DeleteBackup";
+    public const string InstallWithOperation = "InstallWithOperation";
+    public const string StartWithOperation = "StartWithOperation";
+    public const string StopWithOperation = "StopWithOperation";
+    public const string RestartWithOperation = "RestartWithOperation";
+    public const string KillWithOperation = "KillWithOperation";
 }
+
+/// <summary>Repository and stable version the agent must verify before replacing its executable.</summary>
+public sealed record AgentUpdateRequest(string Version, string Repository);
 
 /// <summary>Names of hub methods the agent calls on the site.</summary>
 public static class AgentHubMethods
@@ -57,7 +67,8 @@ public sealed record AgentMachineDto(
     int CpuCount,
     long MemoryMb,
     long DiskFreeMb,
-    long DiskTotalMb);
+    long DiskTotalMb,
+    IReadOnlyList<string>? Capabilities = null);
 
 /// <summary>POST /api/agent/register: exchanges a one-time join token for the agent key.</summary>
 public sealed record AgentRegisterRequest(string Token, string? Name, AgentMachineDto Machine);
@@ -79,7 +90,12 @@ public sealed record ManagedServerConfigDto(
     bool EulaAccepted,
     Guid? BuildId,
     int BuildRevision,
-    IReadOnlyDictionary<string, string> Properties);
+    IReadOnlyDictionary<string, string> Properties,
+    bool IsTestInstance = false,
+    IReadOnlyList<TestWhitelistProfileDto>? TestWhitelist = null,
+    DateTimeOffset? TestExpiresAt = null);
+
+public sealed record TestWhitelistProfileDto(Guid ProfileId, string Name);
 
 /// <summary>Live state of one server, reported by the agent on every change and with each heartbeat.</summary>
 public sealed record ServerStatusReportDto(
@@ -94,14 +110,19 @@ public sealed record ServerStatusReportDto(
     long MemoryMb,
     long DiskUsedMb,
     DateTimeOffset? StartedAt,
-    string? LastError);
+    string? LastError,
+    Guid? OperationId = null,
+    IReadOnlyList<AgentOperationEventDto>? RecentOperations = null);
+
+/// <summary>Sanitized lifecycle event for an agent operation; contains no raw logs or exception text.</summary>
+public sealed record AgentOperationEventDto(DateTimeOffset At, Guid? OperationId, string Operation, string Outcome);
 
 public sealed record AgentHeartbeatDto(AgentMachineDto Machine, double CpuPercent, long MemoryUsedMb, IReadOnlyList<ServerStatusReportDto> Servers);
 
 public sealed record ConsoleLinesDto(Guid ServerId, IReadOnlyList<string> Lines);
 
 /// <summary>Result of a command; Error is a message for the admin in Russian.</summary>
-public sealed record AgentResult(bool Ok, string? Error = null)
+public sealed record AgentResult(bool Ok, string? Error = null, Guid? OperationId = null)
 {
     public static AgentResult Success { get; } = new(true);
     public static AgentResult Fail(string error) => new(false, error);

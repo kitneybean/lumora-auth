@@ -1,10 +1,12 @@
 @page "/admin/servers"
 @rendermode InteractiveServer
 @using Microsoft.AspNetCore.Components.Forms
+@using Lumora.Auth.Core.Servers
 @inject AdminAudit Audit
 @inject ServerService ServersService
 @inject BuildService BuildsService
 @inject AgentConnectionManager Connections
+@inject AgentService AgentsService
 
 <PageTitle>Серверы — Lumora</PageTitle>
 
@@ -28,8 +30,12 @@
                     <button type="button" class="list-group-item list-group-item-action d-flex gap-3 align-items-center @(edit?.Id == s.Id ? "active" : "")" @onclick="() => Edit(s)">
                         <ServerIconView Base64="@s.IconBase64" Name="@s.Name" />
                         <div class="flex-grow-1 text-start">
-                            <div class="fw-semibold">@s.Name @if (!s.IsEnabled) { <span class="badge text-bg-secondary ms-1">выключен</span> }</div>
+                            <div class="fw-semibold">@s.Name @if (s.IsTestInstance) { <span class="badge text-bg-warning ms-1">тест</span> } else if (!s.IsEnabled) { <span class="badge text-bg-secondary ms-1">выключен</span> }</div>
                             <div class="small"><code class="@(edit?.Id == s.Id ? "text-white" : "")">@s.ConnectionString</code></div>
+                            <div class="d-flex flex-wrap gap-1 small mt-1">
+                                <span class="badge text-bg-secondary">Главная: @(GameServerVisibility.IsShownOnWebsite(s) ? "показывается" : "скрыт")</span>
+                                <span class="badge @(LauncherBadgeClass(GameServerVisibility.GetLauncherVisibility(s)))">Лаунчер: @LauncherVisibilityText(GameServerVisibility.GetLauncherVisibility(s))</span>
+                            </div>
                             <div class="mt-1"><ServerStateBadge Managed="s.AgentId is not null" Status="Connections.Status(s.Id, s.AgentId)" /></div>
                         </div>
                         <div class="text-end small">
@@ -62,8 +68,16 @@
                         @if (!isNew)
                         {
                             <a class="btn btn-sm btn-primary" href="admin/servers/@edit.Id"><Icon Name="console" Size="16" /> Управление</a>
+                            @if (!edit.IsTestInstance)
+                            {
+                                <button class="btn btn-sm btn-outline-warning" @onclick="CreateTestAsync" disabled="@(busyTest || !CanCreateTest(edit))" title="@TestAgentHint(edit)">@(busyTest ? "Создаю…" : "Создать тест-копию")</button>
+                            }
                         }
                     </div>
+                    @if (!isNew && !edit.IsTestInstance)
+                    {
+                        <div class="alert alert-info py-2 small">Тестовая копия запускается только на Linux-агенте с systemd и delegated cgroup v2: до 2 CPU, heap JVM до 2 ГиБ и до 768 МиБ запаса процессу. Дисковый предел 10 ГиБ проверяется программно раз в минуту.</div>
+                    }
                     <div class="d-flex gap-3 align-items-center mb-3">
                         <ServerIconView Base64="@edit.IconBase64" Name="@edit.Name" Size="64" />
                         <div class="flex-grow-1">
@@ -132,6 +146,10 @@
                             }
                             else
                             {
+                                @if (edit.IsTestInstance)
+                                {
+                                    <div class="alert alert-warning py-2 mt-2 mb-0 w-100">При подтверждении будут удалены каталог тестового сервера, мир и его бэкапы. Агент должен быть в сети.</div>
+                                }
                                 <button class="btn btn-danger ms-auto" @onclick="DeleteAsync">Точно удалить</button>
                             }
                         }
@@ -149,11 +167,30 @@
 @code {
     private List<GameServer>? servers;
     private List<BuildService.BuildSummary> builds = [];
+    private List<Lumora.Auth.Core.Entities.Agent> agents = [];
     private GameServer? edit;
     private bool isNew;
     private bool confirmDelete;
+    private bool busyTest;
     private string? error;
     private string? saved;
+
+    private static string LauncherVisibilityText(LauncherVisibility visibility) => visibility switch
+    {
+        LauncherVisibility.Disabled => "выключен",
+        LauncherVisibility.MissingBuild => "не назначена сборка",
+        LauncherVisibility.BuildNotPublished => "сборка не опубликована",
+        LauncherVisibility.TestWhitelist => "тестовый, только whitelist",
+        LauncherVisibility.Public => "показывается",
+        _ => "неизвестно",
+    };
+
+    private static string LauncherBadgeClass(LauncherVisibility visibility) => visibility switch
+    {
+        LauncherVisibility.Public => "text-bg-success",
+        LauncherVisibility.TestWhitelist => "text-bg-info",
+        _ => "text-bg-warning",
+    };
 
     protected override async Task OnInitializedAsync() => await ReloadAsync();
 
@@ -161,7 +198,15 @@
     {
         servers = await ServersService.ListAsync();
         builds = await BuildsService.ListAsync();
+        agents = await AgentsService.ListAsync();
     }
+
+    private bool CanCreateTest(GameServer? server) => server?.Agent?.Hostname is { Length: > 0 } hostname
+        && agents.Count(a => a.IsTestAgent && !a.IsRevoked && a.Hostname?.Equals(hostname, StringComparison.OrdinalIgnoreCase) == true && Connections.IsOnline(a.Id)) == 1;
+
+    private string TestAgentHint(GameServer? server) => CanCreateTest(server)
+        ? "Создать изолированную копию на отдельном тестовом агенте этого хоста"
+        : "Нужен подключённый агент с ролью «тестовый» на том же хосте. Назначьте его в Админка → Агенты.";
 
     private void New()
     {
@@ -184,9 +229,9 @@
         error = null;
         edit = new GameServer
         {
-            Id = s.Id, Name = s.Name, Description = s.Description, Address = s.Address, Port = s.Port, IconBase64 = s.IconBase64,
+            Id = s.Id, Name = s.Name, Description = s.Description, Address = s.Address, Port = s.Port, IconBase64 = s.IconBase64, AgentId = s.AgentId, Agent = s.Agent,
             GameBuildId = s.GameBuildId, SortOrder = s.SortOrder, AddToServerList = s.AddToServerList, AutoConnect = s.AutoConnect,
-            IsEnabled = s.IsEnabled,
+            IsEnabled = s.IsEnabled, IsTestInstance = s.IsTestInstance,
         };
     }
 
@@ -230,10 +275,35 @@
     {
         if (edit is null)
             return;
-        await ServersService.DeleteAsync(edit.Id);
+        error = await ServersService.DeleteAsync(edit.Id);
+        if (error is not null)
+            return;
         await Audit.LogAsync("server.delete", $"{edit.Name} {edit.Address}:{edit.Port}");
         saved = $"Сервер «{edit.Name}» удалён.";
         edit = null;
         await ReloadAsync();
+    }
+
+    private async Task CreateTestAsync()
+    {
+        if (edit is null) return;
+        busyTest = true;
+        try
+        {
+            var (test, failure) = await ServersService.CreateTestInstanceAsync(edit.Id);
+            if (failure is not null)
+            {
+                error = failure;
+                return;
+            }
+            await Audit.LogAsync("server.test.create", $"{test!.Id} копия {edit.Id}, сборка {test.GameBuildId}, порт {test.Port}");
+            saved = $"Тестовая копия «{test.Name}» создана на порту {test.Port}. Ограничения запуска: до 2 CPU, heap JVM до 2 ГиБ и до 768 МиБ памяти процессу; для запуска нужны Linux, systemd и delegated cgroup v2. Диск ограничен программной проверкой 10 ГиБ. Добавьте разрешённые ники — только эти игроки увидят сервер в лаунчере. Каталог и мир отделены от основного сервера.";
+            edit = null;
+            await ReloadAsync();
+        }
+        finally
+        {
+            busyTest = false;
+        }
     }
 }

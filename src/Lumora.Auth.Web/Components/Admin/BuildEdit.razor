@@ -1,6 +1,7 @@
 @page "/admin/builds/{Id:guid}"
 @rendermode InteractiveServer
 @using Microsoft.AspNetCore.Components.Forms
+@using System.Diagnostics
 @inject AdminAudit Audit
 @inject BuildService BuildsService
 @inject GameVersionsService Versions
@@ -21,15 +22,37 @@
     <h1>@build.Name</h1>
     <BuildStatus IsPublished="build.IsPublished" Revision="build.Revision" HasChanges="build.HasUnpublishedChanges" />
     <div class="ms-auto d-flex gap-2">
-        <button class="btn btn-success" @onclick="PublishAsync" disabled="@busy">
-            @(build.IsPublished ? "Опубликовать изменения" : "Опубликовать")
-        </button>
+        @if (!confirmPublish)
+        {
+            <button class="btn btn-success" @onclick="() => confirmPublish = true" disabled="@busy">
+                @(build.IsPublished ? "Опубликовать изменения…" : "Опубликовать…")
+            </button>
+        }
         @if (build.IsPublished)
         {
             <button class="btn btn-outline-secondary" @onclick="UnpublishAsync" disabled="@busy">Снять с публикации</button>
         }
     </div>
 </div>
+
+@if (confirmPublish)
+{
+    <div class="alert alert-warning d-flex flex-wrap align-items-center gap-2" role="alert">
+        <div class="me-auto">
+            <strong>Опубликовать draft r@build.DraftRevision?</strong>
+            Игроки получат файлы этой ревизии при следующем запуске лаунчера.
+            В снимок войдут @build.Files.Count файлов (@Builds.Size(build.Files.Sum(f => f.Size))).
+            @if (build.RequirePassedTestBeforePublish)
+            {
+                var hasPassingRun = testRuns.Any(run => run.DraftRevision == build.DraftRevision && run.Passed);
+                var hasEligibleServer = build.Servers.Any(server => server.IsTestInstance && server.IsEnabled && server.AgentId is not null);
+                <span class="d-block">Проверка текущего draft: @(hasPassingRun && hasEligibleServer ? "пройдена" : "не пройдена или тестовый сервер недоступен").</span>
+            }
+        </div>
+        <button class="btn btn-success btn-sm" @onclick="PublishAsync" disabled="@(busy || !CanConfirmPublish)">Подтвердить публикацию</button>
+        <button class="btn btn-outline-secondary btn-sm" @onclick="() => confirmPublish = false" disabled="@busy">Отмена</button>
+    </div>
+}
 
 @if (message is not null)
 {
@@ -75,7 +98,23 @@
                     </div>
                     @if (uploadStatus is not null)
                     {
-                        <div class="small mt-2">@uploadStatus</div>
+                        <div class="small mt-2" role="status" aria-live="polite">@uploadStatus</div>
+                        @if (uploadOperationId is { } operationId)
+                        {
+                            <div class="small text-body-secondary">Код операции: <code>@operationId.ToString("N")</code></div>
+                        }
+                        @if (busy && uploadTransferring && uploadFileSize > 0)
+                        {
+                            <div class="progress mt-2" role="progressbar" aria-label="Передача файла на сервер"
+                                 aria-valuenow="@uploadPercent" aria-valuemin="0" aria-valuemax="100">
+                                <div class="progress-bar bg-success" style="width: @(uploadPercent)%"></div>
+                            </div>
+                            <div class="small text-body-secondary mt-1">@Builds.Size(uploadBytesReceived) из @Builds.Size(uploadFileSize) · @uploadPercent%@if (uploadBytesPerSecond > 0){<text> · @Builds.Size(uploadBytesPerSecond)/с</text>}</div>
+                        }
+                        @if (busy && uploadCancellation is not null)
+                        {
+                            <button class="btn btn-sm btn-outline-secondary mt-2" @onclick="CancelUpload">Отменить загрузку</button>
+                        }
                     }
                 </div>
 
@@ -215,6 +254,11 @@
                         <input class="form-control" type="number" min="1024" step="512" @bind="edit.RecommendedMemoryMb" />
                     </div>
                 </div>
+                <div class="form-check form-switch mb-1">
+                    <input class="form-check-input" type="checkbox" id="require-test-before-publish" @bind="edit.RequirePassedTestBeforePublish" />
+                    <label class="form-check-label" for="require-test-before-publish">Требовать проверку тестового сервера перед публикацией</label>
+                </div>
+                <div class="form-text mb-3">Если включено, опубликовать можно только текущую черновую ревизию с успешным запуском на тестовом сервере.</div>
                 <div class="mb-3">
                     <label class="form-label">Обязательные аргументы JVM</label>
                     <textarea class="form-control font-monospace small" rows="3" @bind="jvmArgs" placeholder="-XX:+UseG1GC"></textarea>
@@ -261,6 +305,71 @@
             </div>
         </div>
 
+        <div class="card mb-4">
+            <div class="card-body">
+                <h5 class="card-title">История проверок</h5>
+                @if (testRuns.Count == 0)
+                {
+                    <p class="small text-body-secondary mb-0">Проверок пока нет. Для тестового сервера откройте управление и нажмите «Проверить запуск».</p>
+                }
+                else
+                {
+                    <ul class="list-unstyled small mb-0">
+                        @foreach (var run in testRuns)
+                        {
+                            <li class="mb-2">
+                                <span class="badge @(run.Passed ? "text-bg-success" : "text-bg-danger")">@(run.Passed ? "пройдена" : "ошибка")</span>
+                                <span class="ms-1">draft r@run.DraftRevision · @run.CompletedAt.ToLocalTime().ToString("g")</span>
+                                <div class="text-body-secondary">@run.Details</div>
+                            </li>
+                        }
+                    </ul>
+                }
+            </div>
+        </div>
+
+        <div class="card mb-4">
+            <div class="card-body">
+                <h5 class="card-title">Опубликованные ревизии</h5>
+                @if (revisions.Count == 0)
+                {
+                    <p class="small text-body-secondary mb-0">История появится после публикации. Предыдущие текущие снимки будут сохранены миграцией.</p>
+                }
+                else
+                {
+                    <ul class="list-unstyled small mb-0">
+                        @foreach (var revision in revisions)
+                        {
+                            <li class="border-bottom py-2">
+                                <div class="d-flex align-items-center gap-2">
+                                    <b>r@revision.Revision</b>
+                                    @if (revision.IsRollback) { <span class="badge text-bg-warning">откат к r@revision.RolledBackFromRevision</span> }
+                                    @if (build.IsPublished && revision.Revision == build.Revision) { <span class="badge text-bg-success">текущая</span> }
+                                    <span class="text-body-secondary ms-auto">@revision.PublishedAt.ToLocalTime().ToString("g")</span>
+                                </div>
+                                <div class="text-body-secondary">@(revision.PublishedBy ?? "Автор не записан")</div>
+                                @if (build.IsPublished && revision.Revision < build.Revision)
+                                {
+                                    @if (confirmRollbackRevision == revision.Revision)
+                                    {
+                                        <div class="mt-1">
+                                            <span>Создать новую ревизию с содержимым r@revision.Revision?</span>
+                                            <button class="btn btn-sm btn-danger ms-2" @onclick="() => RollbackAsync(revision.Revision)" disabled="@busy">Подтвердить откат</button>
+                                            <button class="btn btn-sm btn-link" @onclick="() => confirmRollbackRevision = null">Отмена</button>
+                                        </div>
+                                    }
+                                    else
+                                    {
+                                        <button class="btn btn-sm btn-outline-warning mt-1" @onclick="() => confirmRollbackRevision = revision.Revision" disabled="@busy">Откатить на r@revision.Revision</button>
+                                    }
+                                }
+                            </li>
+                        }
+                    </ul>
+                }
+            </div>
+        </div>
+
         <div class="card border-danger-subtle">
             <div class="card-body">
                 <h6 class="text-danger">Удаление сборки</h6>
@@ -283,6 +392,7 @@
     private const long MaxFileSize = 1024L * 1024 * 1024;
 
     [Parameter] public Guid Id { get; set; }
+    [CascadingParameter] private Task<AuthenticationState>? AuthState { get; set; }
 
     private GameBuild? build;
     private bool notFound;
@@ -290,18 +400,37 @@
     private string jvmArgs = "";
     private List<SyncRule> rules = [];
     private List<BuildFile> files = [];
+    private List<BuildService.TestRunSummary> testRuns = [];
+    private List<BuildService.PublishedRevisionSummary> revisions = [];
     private readonly HashSet<Guid> selected = [];
     private string filter = "";
     private string uploadFolder = "mods";
     private string? uploadStatus;
+    private long uploadFileSize;
+    private long uploadBytesReceived;
+    private long lastReportedUploadBytes;
+    private int uploadCommittedFileCount;
+    private long uploadStartedAt;
+    private long uploadBytesPerSecond;
+    private int uploadPercent;
+    private bool uploadTransferring;
+    private CancellationTokenSource? uploadCancellation;
+    private Guid? uploadOperationId;
+    private Guid? activeOperationId;
     private IReadOnlyList<string> mcVersions = [];
     private IReadOnlyList<string> loaderVersions = [];
     private bool busy;
     private BuildService.ModReport? modReport;
     private bool checking;
     private bool confirmDelete;
+    private bool confirmPublish;
+    private int? confirmRollbackRevision;
+    private bool CanConfirmPublish => build is not null && (!build.RequirePassedTestBeforePublish ||
+        (testRuns.Any(run => run.DraftRevision == build.DraftRevision && run.Passed) &&
+         build.Servers.Any(server => server.IsTestInstance && server.IsEnabled && server.AgentId is not null)));
     private string? message;
     private bool messageIsError;
+    private string? actor;
 
     private IEnumerable<BuildFile> VisibleFiles => string.IsNullOrWhiteSpace(filter)
         ? files
@@ -311,6 +440,7 @@
 
     protected override async Task OnInitializedAsync()
     {
+        actor = AuthState is null ? null : (await AuthState).User.Identity?.Name;
         await ReloadAsync(resetForm: true);
     }
 
@@ -331,6 +461,8 @@
         if (build is null)
             return;
         files = build.Files;
+        testRuns = await BuildsService.TestRunsAsync(Id);
+        revisions = await BuildsService.RevisionsAsync(Id);
         selected.IntersectWith(files.Select(f => f.Id));
         if (!resetForm)
             return;
@@ -339,6 +471,7 @@
             Id = build.Id, Name = build.Name, Description = build.Description, MinecraftVersion = build.MinecraftVersion,
             Loader = build.Loader, LoaderVersion = build.LoaderVersion, JavaMajorVersion = build.JavaMajorVersion,
             RecommendedMemoryMb = build.RecommendedMemoryMb,
+            RequirePassedTestBeforePublish = build.RequirePassedTestBeforePublish,
         };
         jvmArgs = string.Join('\n', build.JvmArguments);
         rules = build.SyncRules.Select(r => new SyncRule { Path = r.Path, Policy = r.Policy }).ToList();
@@ -386,18 +519,33 @@
     private async Task UploadAsync(InputFileChangeEventArgs e)
     {
         var list = e.GetMultipleFiles(500);
+        var operationId = Guid.NewGuid();
+        using var cancellation = new CancellationTokenSource();
+        uploadCancellation = cancellation;
+        uploadOperationId = operationId;
+        activeOperationId = operationId;
+        using var operationScope = Logger.BeginScope(new Dictionary<string, object> { ["OperationId"] = operationId });
         int added = 0, updated = 0;
         var skipped = new List<string>();
         var notes = new List<string>();
+        uploadCommittedFileCount = 0;
         await RunAsync(async () =>
         {
             for (var i = 0; i < list.Count; i++)
             {
                 var file = list[i];
+                uploadFileSize = file.Size;
+                uploadBytesReceived = 0;
+                lastReportedUploadBytes = 0;
+                uploadStartedAt = Stopwatch.GetTimestamp();
+                uploadBytesPerSecond = 0;
+                uploadPercent = 0;
+                uploadTransferring = true;
                 uploadStatus = $"Загружаю {file.Name} ({i + 1} из {list.Count}, {Builds.Size(file.Size)})…";
                 StateHasChanged();
                 if (file.Size > MaxFileSize)
                 {
+                    uploadTransferring = false;
                     skipped.Add($"{file.Name} (больше 1 ГБ)");
                     continue;
                 }
@@ -410,12 +558,15 @@
                     var tmp = Path.Combine(Path.GetTempPath(), "lumora-upload-" + Guid.NewGuid().ToString("N") + ".zip");
                     await using (var spool = new FileStream(tmp, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose))
                     {
-                        await browserStream.CopyToAsync(spool);
+                        await CopyUploadToAsync(browserStream, spool, cancellation.Token);
+                        uploadTransferring = false;
                         spool.Position = 0;
                         try
                         {
+                            uploadStatus = $"Архив получен. Обрабатываю файлы ({i + 1} из {list.Count})…";
+                            await InvokeAsync(StateHasChanged);
                             var progress = new Progress<string>(text => { uploadStatus = text; InvokeAsync(StateHasChanged); });
-                            var imported = await BuildsService.ImportArchiveAsync(Id, spool, null, progress);
+                            var imported = await BuildsService.ImportArchiveAsync(Id, spool, null, progress, cancellation.Token, operationId);
                             notes.AddRange(imported.Notes);
                             result = new BuildService.AddResult(imported.Added, imported.Updated, imported.Skipped);
                         }
@@ -434,19 +585,52 @@
                         skipped.Add(file.Name);
                         continue;
                     }
-                    result = await BuildsService.AddFileAsync(Id, path, browserStream);
+                    result = await BuildsService.AddFileAsync(Id, path, browserStream, cancellation.Token, progress: new Progress<long>(ReportUploadBytes), operationId: operationId);
+                    uploadTransferring = false;
                 }
                 added += result.Added;
                 updated += result.Updated;
+                uploadCommittedFileCount += result.Added + result.Updated;
                 skipped.AddRange(result.Skipped);
             }
             await ReloadAsync(resetForm: true);
-            await Audit.LogAsync("build.upload", $"{build?.Name}: добавлено {added}, заменено {updated}, файлов в загрузке {list.Count}");
-            uploadStatus = string.Join(" ", notes) + (notes.Count > 0 ? " " : "") + $"Готово: добавлено {added}, заменено {updated}."
+            await Audit.LogAsync("build.upload", $"operation:{operationId:N}; {build?.Name}: добавлено {added}, заменено {updated}, файлов в загрузке {list.Count}");
+            uploadStatus = $"Операция {operationId:N}. " + string.Join(" ", notes) + (notes.Count > 0 ? " " : "") + $"Готово: добавлено {added}, заменено {updated}."
                 + (skipped.Count > 0 ? $" Пропущено ({skipped.Count}): {string.Join(", ", skipped.Take(10))}{(skipped.Count > 10 ? "…" : "")}" : "");
             if (files.Any(f => f.Path.StartsWith("mods/", StringComparison.Ordinal)))
                 modReport = await BuildsService.AnalyzeModsAsync(Id);
+            uploadFileSize = 0;
+            uploadTransferring = false;
         });
+        uploadCancellation = null;
+        activeOperationId = null;
+    }
+
+    private void CancelUpload() => uploadCancellation?.Cancel();
+
+    private async Task CopyUploadToAsync(Stream source, Stream destination, CancellationToken cancellationToken)
+    {
+        var buffer = new byte[1024 * 1024];
+        long total = 0;
+        int read;
+        while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
+        {
+            await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
+            total += read;
+            ReportUploadBytes(total);
+        }
+    }
+
+    private void ReportUploadBytes(long received)
+    {
+        if (received != uploadFileSize && received - lastReportedUploadBytes < 4L * 1024 * 1024)
+            return;
+        lastReportedUploadBytes = received;
+        uploadBytesReceived = received;
+        uploadPercent = uploadFileSize == 0 ? 100 : (int)Math.Clamp(received * 100 / uploadFileSize, 0, 100);
+        var elapsed = Stopwatch.GetElapsedTime(uploadStartedAt).TotalSeconds;
+        uploadBytesPerSecond = elapsed > 0 ? (long)(received / elapsed) : 0;
+        _ = InvokeAsync(StateHasChanged);
     }
 
     private async Task SaveFileAsync(BuildFile f, FileSide? side = null, FileInstallMode? mode = null, string? displayName = null)
@@ -490,12 +674,16 @@
 
     private async Task PublishAsync()
     {
-        if (build is { Servers.Count: 0 })
-            Show("Сборка опубликована, но к ней не привязан ни один сервер.", error: false);
+        if (!CanConfirmPublish)
+        {
+            Show("Нельзя опубликовать: текущий черновик не прошёл проверку на включённом тестовом сервере.", error: true);
+            return;
+        }
         await RunAsync(async () =>
         {
-            var revision = await BuildsService.PublishAsync(Id);
+            var revision = await BuildsService.PublishAsync(Id, actor);
             await Audit.LogAsync("build.publish", $"{build?.Name} r{revision}");
+            confirmPublish = false;
             await ReloadAsync(resetForm: false);
             Show($"Опубликована ревизия r{revision}. Лаунчеры обновят сборку при следующем запуске.");
         });
@@ -507,6 +695,15 @@
         await Audit.LogAsync("build.unpublish", build?.Name);
         await ReloadAsync(resetForm: false);
         Show("Сборка скрыта из лаунчера.");
+    });
+
+    private async Task RollbackAsync(int targetRevision) => await RunAsync(async () =>
+    {
+        var revision = await BuildsService.RollbackAsync(Id, targetRevision, actor);
+        await Audit.LogAsync("build.rollback", $"{build?.Name}: r{targetRevision} → r{revision}");
+        confirmRollbackRevision = null;
+        await ReloadAsync(resetForm: false);
+        Show($"Создана ревизия r{revision} с содержимым r{targetRevision}. Рабочий черновик сохранён отдельно.");
     });
 
     private async Task DeleteAsync()
@@ -526,8 +723,16 @@
         }
         catch (Exception ex)
         {
+            if (ex is OperationCanceledException && uploadCancellation?.IsCancellationRequested == true)
+            {
+                var operation = uploadOperationId is { } id ? $"Операция {id:N} отменена. " : "Загрузка отменена. ";
+                uploadStatus = uploadCommittedFileCount == 0
+                    ? operation + "Изменений нет: текущий файл или архив не был зафиксирован."
+                    : operation + $"Уже сохранено файлов: {uploadCommittedFileCount}. Текущий файл/архив и оставшиеся файлы не применены.";
+                return;
+            }
             Logger.LogError(ex, "Build edit failed");
-            Show("Ошибка: " + ex.Message, error: true);
+            Show("Ошибка: " + ex.Message + (activeOperationId is { } operationId ? $" Код операции: {operationId:N}." : ""), error: true);
         }
         finally
         {

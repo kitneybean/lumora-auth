@@ -3,10 +3,13 @@
 @implements IDisposable
 @using System.Text.RegularExpressions
 @using Microsoft.EntityFrameworkCore
+@using Lumora.Shared
 @inject AgentService AgentsService
 @inject AgentConnectionManager Connections
 @inject ServerService ServersService
+@inject BuildService BuildsService
 @inject IDbContextFactory<LumoraDbContext> DbFactory
+@inject AdminAudit Audit
 
 <PageTitle>@(server?.Name ?? "Сервер") — Lumora</PageTitle>
 
@@ -23,6 +26,10 @@
     @if (server.AgentId is not null && status is not null)
     {
         <div class="ms-auto d-flex flex-wrap gap-2">
+            @if (server.IsTestInstance)
+            {
+                <button class="btn btn-warning" @onclick="RunSmokeCheckAsync" disabled="@(busy || testing)">@(testing ? "Проверяю…" : "Проверить запуск и остановить")</button>
+            }
             @if (status.State is ManagedServerState.Stopped or ManagedServerState.Crashed)
             {
                 <button class="btn btn-primary" @onclick='() => RunAsync(AgentMethods.Start)' disabled="@busy"><Icon Name="play" Size="18" /> Запустить</button>
@@ -45,9 +52,9 @@
             }
             @if (status.State is not (ManagedServerState.Installing or ManagedServerState.Stopping))
             {
-                <button class="btn @(UpdateAvailable ? "btn-primary" : "btn-outline-secondary")" @onclick='() => RunAsync(AgentMethods.Install)' disabled="@(busy || server.GameBuild is not { IsPublished: true })"
-                        title="Ставит Java, ядро и файлы сборки; запущенный сервер будет перезапущен">
-                    <Icon Name="download" Size="18" /> @(status.InstalledRevision is null ? "Установить" : UpdateAvailable ? "Обновить сборку" : "Переустановить")
+                <button class="btn @(UpdateAvailable ? "btn-primary" : "btn-outline-secondary")" @onclick='() => RunAsync(AgentMethods.Install)' disabled="@(busy || server.GameBuild is null || (!server.IsTestInstance && !server.GameBuild.IsPublished))"
+                        title="Ставит Java, ядро и @(server.IsTestInstance ? "текущую черновую тестовую ревизию" : "опубликованную ревизию"); запущенный сервер будет перезапущен">
+                    <Icon Name="download" Size="18" /> @(server.IsTestInstance ? (status.InstalledRevision is null ? "Установить тестовую сборку" : UpdateAvailable ? "Установить текущий черновик" : "Переустановить тестовую сборку") : (status.InstalledRevision is null ? "Установить" : UpdateAvailable ? "Обновить сборку" : "Переустановить"))
                 </button>
             }
         </div>
@@ -57,6 +64,27 @@
 @if (message is not null)
 {
     <div class="alert @(messageOk ? "alert-success" : "alert-danger") py-2">@message</div>
+}
+@if (testProgress is not null)
+{
+    <div class="alert @(testPassed ? "alert-success" : "alert-info") py-2">@testProgress</div>
+}
+@if (server.IsTestInstance)
+{
+    <div class="alert alert-warning py-2">
+        <div>На Linux/cgroup v2: до 2 CPU, память JVM heap + 768 МБ (heap не выше 2 ГБ), до 512 процессов/потоков. Без делегирования cgroup тест не запустится. Если игроков нет @TestServerLimits.IdleStopMinutes минут, агент штатно остановит тестовый сервер; также действует предохранитель каталога 10 ГБ (это не файловая quota). Мир и файлы при автоостановке сохраняются.</div>
+        <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mt-2">
+            @if (server.TestExpiresAt is { } expiresAt)
+            {
+                <span>Автоостановка через @TestServerLimits.IdleStopMinutes минут без игроков или @expiresAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm")@(expiresAt <= DateTimeOffset.UtcNow ? " · срок истёк" : ""). Данные не удаляются.</span>
+            }
+            else
+            {
+                <span>Срок пока не задан. Продление не удаляет данные.</span>
+            }
+            <button class="btn btn-sm btn-outline-warning" @onclick="ExtendTestLeaseAsync" disabled="@busy">Продлить на @TestServerLimits.LeaseDays дней</button>
+        </div>
+    </div>
 }
 
 @if (server.AgentId is null)
@@ -117,7 +145,13 @@
         }
         @if (status?.LastError is { } err)
         {
-            <div class="alert alert-danger mt-3 mb-0">@err</div>
+            <div class="alert alert-danger mt-3 mb-0">
+                <div>@err</div>
+                @if (status.OperationId is { } operationId)
+                {
+                    <div class="small mt-1">Код операции: <code>@operationId.ToString("N")</code></div>
+                }
+            </div>
         }
         <div class="card mt-3"><div class="card-body">
             <dl class="lm-props mb-0">
@@ -143,9 +177,49 @@
                 <dd>@(agentName ?? "—")</dd>
                 <dt>EULA Minecraft</dt>
                 <dd>@(server.EulaAcceptedAt is { } at ? $"принята {at.ToLocalTime():dd.MM.yyyy HH:mm} ({server.EulaAcceptedBy})" : "не принята — сервер не запустится")</dd>
-                <dt>Место на диске</dt><dd>@(status is null ? "—" : FormatMb(status.DiskUsedMb))</dd>
-            </dl>
+                <dt>Место на диске</dt>
+                <dd>
+                    @if (status is null)
+                    {
+                        <span>—</span>
+                    }
+                    else
+                    {
+                        @FormatMb(status.DiskUsedMb)
+                        @if (server.IsTestInstance)
+                        {
+                            <span> / @FormatMb(TestServerLimits.DiskLimitMb) · программный предел</span>
+                            <div class="form-text">Агент проверяет размер раз в минуту и штатно останавливает тестовый сервер при достижении предела. Это не файловая квота.</div>
+                        }
+                    }
+                </dd>
+        </dl>
         </div></div>
+        @if (RecentOperationEvents.Count > 0)
+        {
+            <div class="card mt-3">
+                <div class="card-body">
+                    <h2 class="h5">Недавние операции агента</h2>
+                    <div class="table-responsive">
+                        <table class="table table-sm align-middle mb-2">
+                            <thead><tr><th>Время</th><th>Операция</th><th>Исход</th><th>operationId</th></tr></thead>
+                            <tbody>
+                                @foreach (var item in RecentOperationEvents)
+                                {
+                                    <tr>
+                                        <td class="text-nowrap">@item.At.ToLocalTime().ToString("dd.MM HH:mm:ss")</td>
+                                        <td>@OperationName(item.Operation)</td>
+                                        <td><span class="badge @OperationOutcomeClass(item.Outcome)">@OperationOutcome(item.Outcome)</span></td>
+                                        <td><code>@item.OperationId?.ToString("N")</code></td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                    <div class="form-text">Показываются только этапы и исход операций. Игровая консоль и текст ошибок сюда не попадают.</div>
+                </div>
+            </div>
+        }
         break;
 
     case "console":
@@ -337,8 +411,16 @@
                 <div class="col-md-6">
                     <label class="form-label" for="m-props">server.properties</label>
                     <textarea id="m-props" class="form-control lm-mono" rows="6" @bind="edit.ServerProperties" placeholder="@PropsHint"></textarea>
-                    <div class="form-text">ключ=значение по строке. Порт, online-mode и enforce-secure-profile сайт ставит сам.</div>
+                        <div class="form-text">ключ=значение по строке. Порт, online-mode и enforce-secure-profile сайт ставит сам.</div>
                 </div>
+                @if (server.IsTestInstance)
+                {
+                    <div class="col-12">
+                        <label class="form-label" for="test-whitelist">Допуск к тестовому серверу</label>
+                        <textarea id="test-whitelist" class="form-control lm-mono" rows="3" @bind="testWhitelistNames" placeholder="Kitney\nPlayerName"></textarea>
+                        <div class="form-text">Укажите ники существующих профилей Lumora — по одному на строку. Только эти игроки увидят сервер в лаунчере и смогут войти; Minecraft whitelist синхронизируется автоматически.</div>
+                    </div>
+                }
                 <div class="col-md-6">
                     <label class="form-label" for="m-jvm">Дополнительные аргументы JVM</label>
                     <textarea id="m-jvm" class="form-control lm-mono" rows="6" @bind="edit.ExtraJvmArgs" placeholder="@JvmHint"></textarea>
@@ -395,6 +477,8 @@
     private List<Agent> agents = [];
     private string? agentName;
     private ServerStatusReportDto? status;
+    private IReadOnlyList<AgentOperationEventDto> RecentOperationEvents =>
+        (Connections.LastStatus(Id)?.RecentOperations ?? []).OrderByDescending(item => item.At).Take(8).ToArray();
     private bool notFound;
     private string tab = "overview";
     private bool busy;
@@ -417,9 +501,15 @@
 
     private bool acceptEula;
     private string? settingsError;
+    private string testWhitelistNames = "";
+    private bool testing;
+    private bool testPassed;
+    private string? testProgress;
 
-    private bool UpdateAvailable => server?.GameBuild is { IsPublished: true } b && status is not null
-        && (status.InstalledRevision is null || status.InstalledBuildId != b.Id || status.InstalledRevision < b.Revision);
+    private bool UpdateAvailable => server?.GameBuild is { } b && status is not null
+        && (server.IsTestInstance || b.IsPublished)
+        && (status.InstalledRevision is null || status.InstalledBuildId != b.Id
+            || status.InstalledRevision < (server.IsTestInstance ? b.DraftRevision : b.Revision));
 
     protected override async Task OnInitializedAsync()
     {
@@ -444,6 +534,9 @@
         notFound = server is null;
         if (server is null)
             return;
+        testWhitelistNames = server.IsTestInstance && !string.IsNullOrWhiteSpace(server.TestWhitelistJson)
+            ? string.Join(Environment.NewLine, System.Text.Json.JsonSerializer.Deserialize<List<TestWhitelistProfileDto>>(server.TestWhitelistJson, LumoraJson.Options)?.Select(p => p.Name) ?? [])
+            : "";
         agents = await db.Agents.AsNoTracking().OrderBy(a => a.Name).ToListAsync();
         agentName = server.Agent is { } a ? $"{a.Name} ({a.Hostname}){(Connections.IsOnline(a.Id) ? "" : " — не в сети")}" : null;
         status = Connections.Status(Id, server.AgentId);
@@ -526,6 +619,136 @@
         }
     }
 
+    private async Task ExtendTestLeaseAsync()
+    {
+        if (server is not { IsTestInstance: true })
+            return;
+        busy = true;
+        var (expiresAt, error) = await ServersService.ExtendTestLeaseAsync(Id);
+        if (error is not null || expiresAt is null)
+        {
+            message = error ?? "Не удалось продлить срок тестового сервера.";
+            messageOk = false;
+        }
+        else
+        {
+            await Audit.LogAsync("server.test.extend", $"{server.Name}: срок до {expiresAt:O}");
+            message = $"Тестовый сервер можно использовать до {expiresAt.Value.ToLocalTime():dd.MM.yyyy HH:mm}. Файлы и мир сохранены.";
+            messageOk = true;
+            await LoadAsync();
+        }
+        busy = false;
+    }
+
+    private async Task RunSmokeCheckAsync()
+    {
+        if (server is not { IsTestInstance: true, AgentId: not null, GameBuild: not null }) return;
+        testing = true;
+        testPassed = false;
+        testProgress = "Устанавливаю текущую тестовую ревизию…";
+        var testStartedAt = DateTimeOffset.UtcNow;
+        var testedBuildId = server.GameBuild.Id;
+        var testedRevision = server.GameBuild.DraftRevision;
+        var operationId = Guid.NewGuid();
+        await InvokeAsync(StateHasChanged);
+        ServerStatusReportDto? current = null;
+        try
+        {
+            var revision = testedRevision;
+            current = Connections.Status(Id, server.AgentId);
+            if (current is null || current.InstalledBuildId != server.GameBuildId || current.InstalledRevision != revision)
+            {
+                var installError = current?.LastError;
+                var install = await AgentsService.CommandAsync(Id, AgentMethods.Install, [Id], actor, $"test revision {revision}", operationId: operationId);
+                if (!install.Ok) throw new InvalidOperationException(install.Error ?? "Агент не принял установку.");
+                current = await WaitForStatusAsync(s => s.InstalledBuildId == server.GameBuildId && s.InstalledRevision == revision
+                    && s.State is ManagedServerState.Stopped or ManagedServerState.Running
+                    || !string.IsNullOrWhiteSpace(s.LastError) && s.LastError != installError, TimeSpan.FromMinutes(20));
+                if (current is null) throw new TimeoutException("Установка не завершилась за 20 минут.");
+                if (current.InstalledBuildId != server.GameBuildId || current.InstalledRevision != revision)
+                    throw new InvalidOperationException(current.LastError ?? "Агент не установил запрошенную тестовую ревизию.");
+                if (current.LastError is not null) throw new InvalidOperationException(current.LastError);
+            }
+
+            current = Connections.Status(Id, server.AgentId);
+            if (current?.State is ManagedServerState.Running or ManagedServerState.Starting)
+            {
+                testProgress = "Останавливаю прежний процесс перед проверкой…";
+                await InvokeAsync(StateHasChanged);
+                var stopped = await AgentsService.CommandAsync(Id, AgentMethods.Stop, [Id], actor, "prepare smoke check", operationId: operationId);
+                if (!stopped.Ok) throw new InvalidOperationException(stopped.Error ?? "Не удалось остановить сервер.");
+                current = await WaitForStatusAsync(s => s.State == ManagedServerState.Stopped, TimeSpan.FromMinutes(2));
+                if (current is null) throw new TimeoutException("Сервер не остановился перед проверкой.");
+            }
+
+            testProgress = "Запускаю Minecraft и жду готовности принимать игроков…";
+            await InvokeAsync(StateHasChanged);
+            var startError = current?.LastError;
+            var start = await AgentsService.CommandAsync(Id, AgentMethods.Start, [Id], actor, "test smoke start", operationId: operationId);
+            if (!start.Ok) throw new InvalidOperationException(start.Error ?? "Агент не принял запуск.");
+            current = await WaitForStatusAsync(s => s.State == ManagedServerState.Running
+                || s.LastError is not null && s.LastError != startError, TimeSpan.FromMinutes(8));
+            if (current is null) throw new TimeoutException("Minecraft не сообщил о готовности за 8 минут.");
+            if (current.State != ManagedServerState.Running)
+                throw new InvalidOperationException(current.LastError ?? "Сервер завершился до готовности.");
+            if (current.LastError is not null) throw new InvalidOperationException(current.LastError);
+
+            testPassed = true;
+            testProgress = $"Ревизия {revision} установлена, Minecraft запустился и готов принимать игроков. Останавливаю тестовый сервер…";
+            await InvokeAsync(StateHasChanged);
+            var stop = await AgentsService.CommandAsync(Id, AgentMethods.Stop, [Id], actor, "stop after smoke check", operationId: operationId);
+            if (!stop.Ok) throw new InvalidOperationException(stop.Error ?? "Проверка прошла, но остановка не принята агентом.");
+            if (await WaitForStatusAsync(s => s.State == ManagedServerState.Stopped, TimeSpan.FromMinutes(2)) is null)
+                throw new TimeoutException("Проверка прошла, но сервер не остановился за 2 минуты.");
+            testProgress = $"Проверка прошла: ревизия {revision} установилась, сервер готов принимать игроков и затем штатно остановился.";
+        }
+        catch (Exception e)
+        {
+            testPassed = false;
+            testProgress = "Проверка не пройдена: " + e.Message;
+            current = Connections.Status(Id, server.AgentId);
+            if (current?.State is ManagedServerState.Running or ManagedServerState.Starting)
+                await AgentsService.CommandAsync(Id, AgentMethods.Stop, [Id], actor, "stop after failed smoke check", operationId: operationId);
+        }
+        finally
+        {
+            try
+            {
+                var recorded = await BuildsService.RecordTestRunAsync(testedBuildId, Id, testedRevision, testPassed, testStartedAt,
+                    $"operation:{operationId:N}; {testProgress ?? "Проверка завершена без подробностей."}");
+                if (testPassed && !recorded)
+                {
+                    testPassed = false;
+                    testProgress = "Проверка завершилась, но сборка изменилась до сохранения результата. Повторите проверку текущего черновика.";
+                }
+            }
+            catch (Exception e)
+            {
+                testPassed = false;
+                testProgress = $"Проверка завершилась, но отчёт не удалось сохранить: {e.Message}";
+            }
+            testing = false;
+            status = Connections.Status(Id, server.AgentId);
+            await InvokeAsync(StateHasChanged);
+        }
+    }
+
+    private async Task<ServerStatusReportDto?> WaitForStatusAsync(Func<ServerStatusReportDto, bool> predicate, TimeSpan timeout)
+    {
+        var until = DateTimeOffset.UtcNow + timeout;
+        while (DateTimeOffset.UtcNow < until)
+        {
+            var latest = Connections.Status(Id, server?.AgentId);
+            if (latest is not null)
+            {
+                status = latest;
+                if (predicate(latest)) return latest;
+            }
+            await Task.Delay(TimeSpan.FromSeconds(1));
+        }
+        return null;
+    }
+
     private async Task SendAsync()
     {
         var text = commandText.Trim().TrimStart('/');
@@ -604,7 +827,7 @@
     private async Task SaveSettingsAsync()
     {
         busy = true;
-        settingsError = await ServersService.SaveManagementAsync(edit, acceptEula, actor);
+        settingsError = await ServersService.SaveManagementAsync(edit, acceptEula, actor, server?.IsTestInstance == true ? testWhitelistNames : null);
         busy = false;
         if (settingsError is not null)
             return;
@@ -617,6 +840,8 @@
     {
         messageOk = result.Ok;
         message = result.Ok ? okText : result.Error;
+        if (result.OperationId is { } operationId)
+            message += $" Код операции: {operationId:N}.";
     }
 
     private static string LineClass(string line) =>
@@ -634,6 +859,35 @@
         var t = DateTimeOffset.UtcNow - started;
         return t.TotalDays >= 1 ? $"{(int)t.TotalDays} д {t.Hours} ч" : t.TotalHours >= 1 ? $"{(int)t.TotalHours} ч {t.Minutes} мин" : $"{t.Minutes} мин";
     }
+
+    private static string OperationName(string operation) => operation switch
+    {
+        "install" => "Установка",
+        "start" => "Запуск",
+        "stop" => "Остановка",
+        "restart" => "Перезапуск",
+        "backup" => "Резервная копия",
+        "restore" => "Восстановление",
+        "disk_limit_stop" => "Остановка по лимиту диска",
+        _ => "Другая операция",
+    };
+
+    private static string OperationOutcome(string outcome) => outcome switch
+    {
+        "accepted" => "Принята",
+        "completed" => "Завершена",
+        "cancelled" => "Отменена",
+        "failed" => "Ошибка",
+        _ => "Неизвестно",
+    };
+
+    private static string OperationOutcomeClass(string outcome) => outcome switch
+    {
+        "completed" => "text-bg-success",
+        "failed" => "text-bg-danger",
+        "cancelled" => "text-bg-secondary",
+        _ => "text-bg-info",
+    };
 
     public void Dispose()
     {

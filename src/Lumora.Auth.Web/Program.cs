@@ -1,3 +1,4 @@
+using System.Net;
 using Lumora.Auth.Data;
 using Lumora.Auth.Web;
 using Lumora.Auth.Web.Components;
@@ -6,6 +7,8 @@ using Lumora.Auth.Web.Yggdrasil;
 using Lumora.Auth.Web.Launcher;
 using Lumora.Auth.Web.Security;
 using Lumora.Auth.Web.Agents;
+using Lumora.Auth.Web.Mcp;
+using ModelContextProtocol.Server;
 using Microsoft.AspNetCore.DataProtection;
 using Microsoft.AspNetCore.Components.Authorization;
 using Microsoft.AspNetCore.Identity;
@@ -17,6 +20,10 @@ builder.WebHost.ConfigureKestrel(o => o.AddServerHeader = false);
 
 var lumoraSection = builder.Configuration.GetSection(LumoraOptions.Section);
 builder.Services.Configure<LumoraOptions>(lumoraSection);
+var securePublicOrigin = lumoraSection.GetValue<bool>(nameof(LumoraOptions.BehindProxy))
+    && (lumoraSection.GetValue<string>(nameof(LumoraOptions.PublicUrl))?.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ?? false);
+if (securePublicOrigin)
+    builder.Services.Configure<CookiePolicyOptions>(options => options.Secure = CookieSecurePolicy.Always);
 
 builder.Services.AddRazorComponents()
     .AddInteractiveServerComponents();
@@ -31,6 +38,24 @@ builder.Services.AddAuthentication(options =>
         options.DefaultSignInScheme = IdentityConstants.ExternalScheme;
     })
     .AddIdentityCookies();
+builder.Services.PostConfigure<Microsoft.AspNetCore.Authentication.Cookies.CookieAuthenticationOptions>(
+    IdentityConstants.ApplicationScheme, options =>
+    {
+        var publicUrl = lumoraSection.GetValue<string>(nameof(LumoraOptions.PublicUrl))?.TrimEnd('/');
+        if (!lumoraSection.GetValue<bool>(nameof(LumoraOptions.BehindProxy))
+            || publicUrl is null
+            || !publicUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase))
+            return;
+
+        options.Events ??= new Microsoft.AspNetCore.Authentication.Cookies.CookieAuthenticationEvents();
+        options.Events.OnRedirectToLogin = context =>
+        {
+            var returnUrl = $"{context.Request.PathBase}{context.Request.Path}{context.Request.QueryString}";
+            var loginUrl = $"{publicUrl}/Account/Login?ReturnUrl={Uri.EscapeDataString(returnUrl)}";
+            context.Response.Redirect(loginUrl);
+            return Task.CompletedTask;
+        };
+    });
 builder.Services.AddAuthorization();
 
 var connectionString = builder.Configuration.GetConnectionString("Lumora")
@@ -52,7 +77,8 @@ builder.Services.AddIdentityCore<ApplicationUser>(options =>
     .AddRoles<IdentityRole>()
     .AddEntityFrameworkStores<LumoraDbContext>()
     .AddSignInManager()
-    .AddDefaultTokenProviders();
+    .AddDefaultTokenProviders()
+    .AddErrorDescriber<LumoraIdentityErrorDescriber>();
 
 builder.Services.AddSingleton<Lumora.Auth.Web.Settings.SiteSettingsService>();
 builder.Services.AddSingleton<Lumora.Auth.Web.Settings.SmtpEmailSender>();
@@ -61,7 +87,14 @@ builder.Services.AddHealthChecks().AddDbContextCheck<LumoraDbContext>();
 builder.Services.AddYggdrasil(builder.Configuration);
 builder.Services.AddLumoraSecurity(builder.Configuration);
 builder.Services.AddScoped<Lumora.Auth.Web.Security.AdminAudit>();
+builder.Services.AddScoped<Lumora.Auth.Web.Admin.DiagnosticsExportService>();
+builder.Services.AddScoped<Lumora.Auth.Web.Deployments.DeploymentService>();
 builder.Services.AddLumoraAgents();
+builder.Services.AddHttpContextAccessor();
+builder.Services.AddScoped<Lumora.Auth.Web.Mcp.McpAccessKeyService>();
+builder.Services.AddMcpServer()
+    .WithHttpTransport()
+    .WithToolsFromAssembly();
 builder.Services.AddScoped<Lumora.Auth.Web.Profiles.ProfileService>();
 builder.Services.AddScoped<Lumora.Auth.Web.Textures.SkinService>();
 builder.Services.AddSingleton<Lumora.Auth.Web.Builds.BuildFileStore>();
@@ -89,6 +122,14 @@ builder.Services.AddHttpClient(nameof(Lumora.Auth.Web.Builds.BuildService), c =>
     c.Timeout = TimeSpan.FromMinutes(5);
     c.DefaultRequestHeaders.UserAgent.ParseAdd("LumoraAuth/1.0 (modpack import)");
 });
+builder.Services.AddHttpClient(nameof(Lumora.Auth.Web.Deployments.DeploymentService), c =>
+{
+    c.BaseAddress = new Uri("https://api.github.com/");
+    c.Timeout = TimeSpan.FromSeconds(15);
+    c.DefaultRequestHeaders.UserAgent.ParseAdd("LumoraAuth-DeploymentControl/1.0");
+    c.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+    c.DefaultRequestHeaders.Add("X-GitHub-Api-Version", "2022-11-28");
+});
 
 // Keep cookie keys across restarts and container rebuilds.
 var dataRoot = Path.GetFullPath(lumoraSection["DataPath"] ?? "data", builder.Environment.ContentRootPath);
@@ -99,14 +140,30 @@ builder.Services.AddDataProtection()
 // Behind a reverse proxy (Caddy/nginx): trust X-Forwarded-* so the site knows the real scheme and client IP.
 if (lumoraSection.GetValue<bool>("BehindProxy"))
 {
+    var trustedProxyAddresses = lumoraSection.GetSection(nameof(LumoraOptions.TrustedProxies))
+        .Get<string[]>() ?? [];
+    var trustedProxies = new List<IPAddress>();
+    foreach (var value in trustedProxyAddresses.Where(value => !string.IsNullOrWhiteSpace(value)))
+    {
+        if (!IPAddress.TryParse(value, out var address))
+            throw new InvalidOperationException($"Invalid Lumora:TrustedProxies IP address: {value}");
+        trustedProxies.Add(address);
+    }
+
     builder.Services.Configure<Microsoft.AspNetCore.Builder.ForwardedHeadersOptions>(o =>
     {
         o.ForwardedHeaders = Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedFor
             | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedProto
             | Microsoft.AspNetCore.HttpOverrides.ForwardedHeaders.XForwardedHost;
-        // The proxy runs in the same private Docker network; the app port is not published.
-        o.KnownIPNetworks.Clear();
-        o.KnownProxies.Clear();
+        foreach (var proxy in trustedProxies)
+        {
+            o.KnownProxies.Add(proxy);
+            // Kestrel on dual-mode sockets can expose an IPv4 peer as an
+            // IPv4-mapped IPv6 address (for example, ::ffff:192.168.2.104).
+            // Trust only that mapped form of the same explicitly configured IP.
+            if (proxy.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork)
+                o.KnownProxies.Add(proxy.MapToIPv6());
+        }
     });
 }
 
@@ -114,6 +171,8 @@ var app = builder.Build();
 
 if (lumoraSection.GetValue<bool>("BehindProxy"))
     app.UseForwardedHeaders();
+if (securePublicOrigin)
+    app.UseCookiePolicy();
 
 // Blocked IPs, scanner probes, hidden /healthz and security headers — before anything else runs.
 app.UseLumoraSecurity();
@@ -149,6 +208,14 @@ app.MapYggdrasil();
 app.MapTextures();
 app.MapLauncherApi();
 app.MapLumoraAgents();
+app.MapMcp("/mcp").RequireAuthorization(Policies.Mcp);
+app.MapGet("/admin/diagnostics.json", async (Lumora.Auth.Web.Admin.DiagnosticsExportService diagnostics, CancellationToken ct) =>
+{
+    var snapshot = await diagnostics.CreateAsync(ct);
+    var json = System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(snapshot,
+        new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web) { WriteIndented = true });
+    return Results.File(json, "application/json; charset=utf-8", $"lumora-diagnostics-{DateTimeOffset.UtcNow:yyyyMMdd-HHmmss}Z.json");
+}).RequireAuthorization(Policies.Admin);
 app.MapStaticAssets();
 app.MapRazorComponents<App>()
     .AddInteractiveServerRenderMode();

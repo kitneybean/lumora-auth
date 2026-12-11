@@ -36,25 +36,25 @@
     <ValidationSummary class="text-danger" role="alert" />
     <div class="mb-3">
         <label for="Input.PlayerName" class="form-label">Ник в игре</label>
-        <InputText @bind-Value="Input.PlayerName" id="Input.PlayerName" class="form-control" autocomplete="nickname" aria-required="true" placeholder="Steve" />
-        <div class="form-text">@ProfileService.NameRules</div>
-        <ValidationMessage For="() => Input.PlayerName" class="text-danger" />
+        <InputText @bind-Value="Input.PlayerName" id="Input.PlayerName" class="form-control" autocomplete="nickname" aria-required="true" aria-describedby="register-player-name-help register-player-name-error" placeholder="Steve" />
+        <div id="register-player-name-help" class="form-text">@ProfileService.NameRules</div>
+        <FieldValidationMessage For="() => Input.PlayerName" Id="register-player-name-error" />
     </div>
     <div class="mb-3">
         <label for="Input.Email" class="form-label">E-mail</label>
-        <InputText @bind-Value="Input.Email" id="Input.Email" class="form-control" autocomplete="username" aria-required="true" placeholder="name@example.com" />
-        <ValidationMessage For="() => Input.Email" class="text-danger" />
+        <InputText @bind-Value="Input.Email" id="Input.Email" class="form-control" autocomplete="username" aria-required="true" aria-describedby="register-email-error" placeholder="name@example.com" />
+        <FieldValidationMessage For="() => Input.Email" Id="register-email-error" />
     </div>
     <div class="row g-3 mb-4">
         <div class="col-sm-6">
             <label for="Input.Password" class="form-label">Пароль</label>
-            <InputText type="password" @bind-Value="Input.Password" id="Input.Password" class="form-control" autocomplete="new-password" aria-required="true" />
-            <ValidationMessage For="() => Input.Password" class="text-danger" />
+            <InputText type="password" @bind-Value="Input.Password" id="Input.Password" class="form-control" autocomplete="new-password" aria-required="true" aria-describedby="register-password-error" />
+            <FieldValidationMessage For="() => Input.Password" Id="register-password-error" />
         </div>
         <div class="col-sm-6">
             <label for="Input.ConfirmPassword" class="form-label">Ещё раз</label>
-            <InputText type="password" @bind-Value="Input.ConfirmPassword" id="Input.ConfirmPassword" class="form-control" autocomplete="new-password" aria-required="true" />
-            <ValidationMessage For="() => Input.ConfirmPassword" class="text-danger" />
+            <InputText type="password" @bind-Value="Input.ConfirmPassword" id="Input.ConfirmPassword" class="form-control" autocomplete="new-password" aria-required="true" aria-describedby="register-confirm-password-error" />
+            <FieldValidationMessage For="() => Input.ConfirmPassword" Id="register-confirm-password-error" />
         </div>
     </div>
     @* Honeypot: hidden from people, bots fill every field. *@
@@ -169,6 +169,7 @@
         [DataType(DataType.Password)]
         public string Password { get; set; } = "";
 
+        [Required(ErrorMessage = "Повторите пароль.")]
         [DataType(DataType.Password)]
         [Compare("Password", ErrorMessage = "Пароли не совпадают.")]
         public string ConfirmPassword { get; set; } = "";

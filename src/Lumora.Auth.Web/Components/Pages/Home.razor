@@ -10,21 +10,25 @@
 <section class="lm-space-wrap lm-hero">
     <canvas class="lm-space" data-space data-seed="7" data-planet="0.8,0.84" data-planet-size="0.42" data-moon="0.52,0.24"></canvas>
     <div class="lm-scrim lm-scrim-hero"></div>
+    @if (Settings.Current.WinterAccentEnabled)
+    {
+        <img class="lm-winter-tree" src="@Assets["images/winter/tree.png"]" alt="" aria-hidden="true" draggable="false" />
+    }
     <div class="container-xl py-5">
         <div class="lm-hero-text">
-            <span class="lm-eyebrow"><Icon Name="cube" Size="16" /> Minecraft с модами</span>
+            <span class="lm-eyebrow">Minecraft с модами</span>
             <h1 class="mt-3 mb-3">@name</h1>
-            <p class="lead mb-4">Свой сервер и свой лаунчер. Сборка модов, скины и вход настраиваются сами: нажми «Играть» — и ты уже в игре.</p>
+            <p class="lead mb-4">Моды и подключение к серверу @name настроены в лаунчере. Создай аккаунт, установи клиент и запускай игру одной кнопкой.</p>
             <div class="d-flex flex-wrap gap-2">
                 <a class="btn btn-lg btn-primary" href="#download" data-os-download>
-                    <Icon Name="download" /> <span data-os-label>Скачать лаунчер</span>
+                    <span data-os-label>Скачать лаунчер</span>
                 </a>
                 <AuthorizeView>
                     <Authorized>
-                        <a class="btn btn-lg btn-outline-secondary" href="Account/Manage"><Icon Name="account" /> Мой кабинет</a>
+                        <a class="btn btn-lg btn-outline-secondary" href="Account/Manage">Мой кабинет</a>
                     </Authorized>
                     <NotAuthorized>
-                        <a class="btn btn-lg btn-outline-secondary" href="Account/Register"><Icon Name="register" /> Создать аккаунт</a>
+                        <a class="btn btn-lg btn-outline-secondary" href="Account/Register">Создать аккаунт</a>
                     </NotAuthorized>
                 </AuthorizeView>
             </div>
@@ -34,7 +38,7 @@
                 var anyOnline = servers.Any(s => s.Status.IsOnline);
                 <div class="lm-hero-stats mt-4">
                     <span><span class="lm-dot @(anyOnline ? "online" : "")"></span> @players @Plural(players, "игрок", "игрока", "игроков") онлайн</span>
-                    <span><Icon Name="servers" Size="16" /> @servers.Count @Plural(servers.Count, "сервер", "сервера", "серверов")</span>
+                    <span>@servers.Count @Plural(servers.Count, "сервер", "сервера", "серверов")</span>
                 </div>
             }
         </div>
@@ -51,9 +55,23 @@
         </div>
         @if (servers is null)
         {
-            <div class="row g-3">
-                <div class="col-lg-6"><div class="card lm-skeleton"></div></div>
-                <div class="col-lg-6"><div class="card lm-skeleton"></div></div>
+            <div class="row g-3" role="status" aria-label="Загружаем список серверов" aria-busy="true">
+                @for (var i = 0; i < 2; i++)
+                {
+                    <div class="col-lg-6">
+                        <div class="card lm-server-skeleton" aria-hidden="true">
+                            <div class="card-body d-flex gap-3">
+                                <div class="lm-skeleton-shape lm-skeleton-icon"></div>
+                                <div class="flex-grow-1">
+                                    <div class="lm-skeleton-shape lm-skeleton-title"></div>
+                                    <div class="lm-skeleton-shape lm-skeleton-description"></div>
+                                    <div class="lm-skeleton-shape lm-skeleton-meta"></div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                }
+                <span class="visually-hidden">Сведения о состоянии и версии серверов появятся здесь.</span>
             </div>
         }
         else if (servers.Count == 0)
@@ -103,7 +121,7 @@
                                         {
                                             <span><Icon Name="package" Size="16" /> @s.BuildName</span>
                                         }
-                                        <button type="button" class="lm-copy ms-auto" data-copy="@s.Address" title="Скопировать адрес">
+                                        <button type="button" class="lm-copy ms-auto" data-copy="@s.Address" title="Скопировать адрес" aria-label="Скопировать адрес @s.Address">
                                             <span>@s.Address</span> <Icon Name="copy" Size="16" />
                                         </button>
                                     </div>
@@ -133,7 +151,7 @@
                 <div class="lm-step">
                     <div class="lm-step-num">2</div>
                     <h3 class="h5">Скачай лаунчер</h3>
-                    <p class="text-body-secondary mb-2">Он сам поставит Java, нужную версию Minecraft, NeoForge и все моды сборки.</p>
+                    <p class="text-body-secondary mb-2">Он установит совместимые Java и Minecraft, нужный загрузчик и файлы выбранной сборки.</p>
                     <a href="#download">Скачать →</a>
                 </div>
             </div>
@@ -158,7 +176,7 @@
                     <h2 class="h3 mb-1">Лаунчер @name</h2>
                     @if (release is not null)
                     {
-                        <p class="text-body-secondary mb-0">Версия @release.Version от @release.PublishedAt.ToLocalTime().ToString("d MMMM yyyy", Ru). Дальше обновляется сам.</p>
+                        <p class="text-body-secondary mb-0">Версия @release.Version от @release.PublishedAt.ToLocalTime().ToString("d MMMM yyyy", Ru). Лаунчер сообщит о новой версии и предложит установить её.</p>
                     }
                     else if (releaseLoaded)
                     {
@@ -183,7 +201,7 @@
                     }
                     else if (releaseLoaded && repoUrl is not null)
                     {
-                        <a class="btn btn-primary" href="@repoUrl" target="_blank" rel="noopener"><Icon Name="github" Size="18" /> Релизы на GitHub</a>
+                        <a class="btn btn-primary" href="@repoUrl" target="_blank" rel="noopener">Релизы на GitHub</a>
                     }
                 </div>
             </div>

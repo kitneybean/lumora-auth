@@ -1,0 +1,73 @@
+name: Deploy Lumora Auth candidate
+run-name: Deploy ${{ inputs.target }} ${{ inputs.image_digest }} op:${{ inputs.operation_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Deploy to the isolated staging slot or promote to production
+        required: true
+        type: choice
+        options:
+          - staging
+          - production
+      image_digest:
+        description: Immutable GHCR image digest
+        required: true
+        type: string
+      operation_id:
+        description: Correlation ID from the admin panel
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: lumora-host-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, lumora-deploy]
+    environment: ${{ inputs.target }}
+    env:
+      LUMORA_DEPLOY_ROOT: ${{ vars.LUMORA_DEPLOY_ROOT }}
+      LUMORA_DEPLOY_STATE_DIR: ${{ vars.LUMORA_DEPLOY_STATE_DIR }}
+    steps:
+      - name: Checkout deployment scripts
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Validate target and immutable image
+        env:
+          TARGET: ${{ inputs.target }}
+          IMAGE: ${{ inputs.image_digest }}
+          OPERATION_ID: ${{ inputs.operation_id }}
+        run: |
+          [[ "$TARGET" == staging || "$TARGET" == production ]]
+          [[ "$IMAGE" =~ ^ghcr\.io/kitneybean/lumora-auth@sha256:[0-9a-f]{64}$ ]]
+          [[ "$OPERATION_ID" =~ ^[0-9a-f]{32}$ ]]
+          [[ -n "$LUMORA_DEPLOY_ROOT" && -d "$LUMORA_DEPLOY_ROOT" ]]
+          echo "Lumora deployment operation: $OPERATION_ID"
+
+      - name: Authenticate Docker to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Deploy isolated staging candidate
+        if: inputs.target == 'staging'
+        env:
+          IMAGE: ${{ inputs.image_digest }}
+          OPERATION_ID: ${{ inputs.operation_id }}
+        run: bash deploy/staging.sh "$IMAGE"
+
+      - name: Back up and promote staged image
+        if: inputs.target == 'production'
+        env:
+          IMAGE: ${{ inputs.image_digest }}
+          OPERATION_ID: ${{ inputs.operation_id }}
+        run: bash deploy/promote.sh "$IMAGE"

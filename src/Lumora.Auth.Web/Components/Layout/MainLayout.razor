@@ -1,17 +1,20 @@
 @inherits LayoutComponentBase
 @inject Lumora.Auth.Web.Settings.SiteSettingsService Settings
+@inject NavigationManager Nav
+
+<a class="lm-skip-link" href="@SkipTarget" data-skip-link>Перейти к содержимому</a>
 
 <header class="lm-topbar">
     <div class="container-xl">
-        <a class="lm-logo" href="">
+        <a class="lm-logo" href="/">
             <img src="favicon.svg" alt="" width="28" height="28" />
             <span>@Settings.Current.ServerName</span>
         </a>
         <nav class="lm-topnav" id="lm-topnav" data-nav-close>
-            <NavLink href="" Match="NavLinkMatch.All"><Icon Name="home" Size="18" /> Главная</NavLink>
-            <a href="#servers"><Icon Name="servers" Size="18" /> Серверы</a>
-            <a href="#start"><Icon Name="rocket" Size="18" /> Как начать</a>
-            <a href="#download"><Icon Name="download" Size="18" /> Лаунчер</a>
+            <NavLink href="/" Match="NavLinkMatch.All">Главная</NavLink>
+            <a href="/#servers">Серверы</a>
+            <a href="/#start">Как начать</a>
+            <a href="/#download">Лаунчер</a>
         </nav>
         <div class="lm-top-actions">
             <UserMenu />
@@ -22,7 +25,7 @@
     </div>
 </header>
 
-<main class="lm-main">
+<main class="lm-main" id="main-content" tabindex="-1">
     @Body
 </main>
 
@@ -33,9 +36,9 @@
             <div>Minecraft — товарный знак Mojang AB. Проект не связан с Mojang и Microsoft.</div>
         </div>
         <div class="d-flex gap-3 align-items-start">
-            <a href="#download">Лаунчер</a>
+            <a href="/#download">Лаунчер</a>
             <a href="Account/Manage">Кабинет</a>
-            <a href="https://github.com/kitneybean" target="_blank" rel="noopener"><Icon Name="github" Size="16" /> GitHub</a>
+            <a href="https://github.com/kitneybean" target="_blank" rel="noopener">GitHub</a>
         </div>
     </div>
 </footer>
@@ -45,3 +48,7 @@
     <a href="." class="reload">Обновить</a>
     <span class="dismiss">✕</span>
 </div>
+
+@code {
+    private string SkipTarget => $"{Nav.Uri.Split('#')[0]}#main-content";
+}

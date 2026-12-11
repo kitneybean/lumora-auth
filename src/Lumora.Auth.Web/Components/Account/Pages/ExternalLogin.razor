@@ -16,17 +16,15 @@
 @inject IdentityRedirectManager RedirectManager
 @inject ILogger<ExternalLogin> Logger
 
-<PageTitle>Register</PageTitle>
+<PageTitle>Регистрация — Lumora</PageTitle>
 
 <StatusMessage Message="@message" />
-<h1>Register</h1>
-<h2>Associate your @ProviderDisplayName account.</h2>
+<h1>Регистрация</h1>
+<h2>Привязка аккаунта @ProviderDisplayName.</h2>
 <hr />
 
 <div  class="alert alert-info">
-    You've successfully authenticated with <strong>@ProviderDisplayName</strong>.
-    Please enter an email address for this site below and click the Register button to finish
-    logging in.
+    Вы вошли через <strong>@ProviderDisplayName</strong>. Укажите e-mail для аккаунта Lumora, чтобы завершить регистрацию.
 </div>
 
 <div class="row">
@@ -35,11 +33,11 @@
             <DataAnnotationsValidator />
             <ValidationSummary class="text-danger" role="alert" />
             <div class="form-floating mb-3">
-                <InputText @bind-Value="Input.Email" id="Input.Email" class="form-control" autocomplete="email" placeholder="Please enter your email." />
-                <label for="Input.Email" class="form-label">Email</label>
-                <ValidationMessage For="() => Input.Email" />
+                <InputText @bind-Value="Input.Email" id="Input.Email" class="form-control" autocomplete="email" aria-required="true" aria-describedby="external-login-email-error" placeholder="name@example.com" />
+                <label for="Input.Email" class="form-label">E-mail</label>
+                <FieldValidationMessage For="() => Input.Email" Id="external-login-email-error" />
             </div>
-            <button type="submit" class="w-100 btn btn-lg btn-primary">Register</button>
+            <button type="submit" class="w-100 btn btn-lg btn-primary">Зарегистрировать аккаунт</button>
         </EditForm>
     </div>
 </div>
@@ -73,14 +71,15 @@
 
         if (RemoteError is not null)
         {
-            RedirectManager.RedirectToWithStatus("Account/Login", $"Error from external provider: {RemoteError}", HttpContext);
+            Logger.LogWarning("External sign-in provider returned an error: {ProviderError}", RemoteError);
+            RedirectManager.RedirectToWithStatus("Account/Login", "Error: Внешний сервис отклонил вход. Попробуйте ещё раз или выберите другой способ.", HttpContext);
             return;
         }
 
         var info = await SignInManager.GetExternalLoginInfoAsync();
         if (info is null)
         {
-            RedirectManager.RedirectToWithStatus("Account/Login", "Error loading external login information.", HttpContext);
+            RedirectManager.RedirectToWithStatus("Account/Login", "Error: Не удалось получить данные для входа через внешний сервис.", HttpContext);
             return;
         }
 
@@ -104,7 +103,7 @@
     {
         if (externalLoginInfo is null)
         {
-            RedirectManager.RedirectToWithStatus("Account/Login", "Error loading external login information.", HttpContext);
+            RedirectManager.RedirectToWithStatus("Account/Login", "Error: Не удалось получить данные для входа через внешний сервис.", HttpContext);
             return;
         }
 
@@ -141,7 +140,7 @@
     {
         if (externalLoginInfo is null)
         {
-            RedirectManager.RedirectToWithStatus("Account/Login", "Error loading external login information during confirmation.", HttpContext);
+            RedirectManager.RedirectToWithStatus("Account/Login", "Error: Не удалось подтвердить вход через внешний сервис.", HttpContext);
             return;
         }
 
@@ -210,8 +209,8 @@
 
     private sealed class InputModel
     {
-        [Required]
-        [EmailAddress]
+        [Required(ErrorMessage = "Укажите e-mail.")]
+        [EmailAddress(ErrorMessage = "Проверьте формат e-mail.")]
         public string Email { get; set; } = "";
     }
 }

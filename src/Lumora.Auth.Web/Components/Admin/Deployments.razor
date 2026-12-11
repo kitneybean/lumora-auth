@@ -1,0 +1,195 @@
+@page "/admin/deployments"
+@rendermode InteractiveServer
+@using Lumora.Auth.Web.Deployments
+@using Lumora.Auth.Web.Settings
+@inject DeploymentService DeploymentControl
+@inject SiteSettingsService Site
+@inject AdminAudit Audit
+
+<PageTitle>Обновление панели — Lumora</PageTitle>
+<AdminNav Title="Обновление панели" Subtitle="Соберите образ, проверьте его в staging и затем запросите production rollout." />
+
+@if (message is not null)
+{
+    <div class="alert @(messageIsError ? "alert-danger" : "alert-info") py-2">@message</div>
+}
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="h5">GitHub Actions</h2>
+        <p class="text-body-secondary">Нужен fine-grained token только для репозитория <code>kitneybean/lumora-auth</code> с разрешением Actions: Read and write. Токен сохраняется зашифрованным и никогда не показывается после сохранения.</p>
+        <div class="d-flex flex-wrap align-items-end gap-2">
+            <div class="flex-grow-1" style="min-width: 280px">
+                <label class="form-label">Fine-grained token @(Site.GitHubActionsConfigured ? "(сохранён)" : "")</label>
+                <input class="form-control" type="password" autocomplete="new-password" @bind="token" placeholder="ghp_… / github_pat_…" />
+            </div>
+            <button class="btn btn-primary" @onclick="SaveTokenAsync" disabled="@(busy || string.IsNullOrWhiteSpace(token))">Сохранить токен</button>
+            @if (Site.GitHubActionsConfigured)
+            {
+                @if (confirmClear)
+                {
+                    <button class="btn btn-danger" @onclick="ClearTokenAsync" disabled="@busy">Подтвердить удаление</button>
+                    <button class="btn btn-link" @onclick="() => confirmClear = false">Отмена</button>
+                }
+                else
+                {
+                    <button class="btn btn-outline-danger" @onclick="() => confirmClear = true" disabled="@busy">Удалить токен</button>
+                }
+            }
+        </div>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="h5">Образ кандидата</h2>
+        <p class="text-body-secondary">Укажите полный GHCR digest, выданный workflow сборки образа, например <code>ghcr.io/kitneybean/lumora-auth@sha256:…</code>. Теги и произвольные образы не принимаются.</p>
+        <label class="form-label" for="image-digest">Image digest</label>
+        <input id="image-digest" class="form-control font-monospace" @bind="imageDigest" placeholder="ghcr.io/kitneybean/lumora-auth@sha256:…" />
+        <div class="row g-2 mt-2 small">
+            @{ var productionImage = DeploymentService.ProductionImage(runs); }
+            <div class="col-lg-6">
+                <span class="text-body-secondary">Текущий production образ:</span>
+                <span>@productionImage.Status</span>
+                @if (productionImage.CurrentDigest is not null)
+                {
+                    <code class="text-break d-block">@productionImage.CurrentDigest</code>
+                }
+                else if (productionImage.LastSuccessfulDigest is not null)
+                {
+                    <span class="d-block text-body-secondary">Последний подтверждённый digest:</span>
+                    <code class="text-break d-block">@productionImage.LastSuccessfulDigest</code>
+                }
+            </div>
+            <div class="col-lg-6"><span class="text-body-secondary">Целевой образ:</span> <code class="text-break">@(string.IsNullOrWhiteSpace(imageDigest) ? "не выбран" : imageDigest.Trim())</code></div>
+        </div>
+        <div class="d-flex flex-wrap gap-2 mt-3">
+            <button class="btn btn-outline-primary" @onclick='() => DispatchAsync("staging")' disabled="@(busy || !Site.GitHubActionsConfigured || string.IsNullOrWhiteSpace(imageDigest))">Развернуть в staging</button>
+            @if (!confirmProduction)
+            {
+                <button class="btn btn-warning" @onclick="() => confirmProduction = true" disabled="@(busy || !CanPromote || !Site.GitHubActionsConfigured)">Продвижение в production…</button>
+            }
+            else
+            {
+                <button class="btn btn-danger" @onclick='() => DispatchAsync("production")' disabled="@(busy || !CanPromote || !Site.GitHubActionsConfigured)">Подтвердить production rollout</button>
+                <button class="btn btn-link" @onclick="() => confirmProduction = false">Отмена</button>
+            }
+            <button class="btn btn-outline-secondary" @onclick="RefreshRunsAsync" disabled="@busy">Обновить журнал</button>
+        </div>
+        @if (!CanPromote)
+        {
+            <div class="form-text mt-2">Production станет доступен после успешной staging-проверки этого же digest.</div>
+        }
+        <div class="form-text mt-2">Production job использует GitHub environment protection. В GitHub задайте обязательное подтверждение для environment <code>production</code>. На хосте нужен self-hosted runner с меткой <code>lumora-deploy</code>; web-контейнер Docker socket не получает.</div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-body">
+        <div class="d-flex align-items-center gap-2">
+            <h2 class="h5 mb-0">Последние запуски workflow</h2>
+            <span class="small text-body-secondary">GitHub Actions · последние 10 ручных запусков</span>
+        </div>
+        @if (runError is not null)
+        {
+            <div class="alert alert-warning mt-3 mb-0">@runError</div>
+        }
+        else if (runs.Count == 0)
+        {
+            <p class="text-body-secondary mt-3 mb-0">Запусков пока нет.</p>
+        }
+        else
+        {
+            <div class="table-responsive mt-3">
+                <table class="table table-sm align-middle">
+                    <thead><tr><th>Кандидат и цель</th><th>Статус</th><th>Создан</th><th></th></tr></thead>
+                    <tbody>
+                        @foreach (var run in runs.Take(10))
+                        {
+                            <tr>
+                                <td class="font-monospace small">@run.Title</td>
+                                <td><span class="badge @(run.Status == "completed" && run.Conclusion == "success" ? "text-bg-success" : run.Status == "completed" ? "text-bg-danger" : "text-bg-info")">@(run.Status == "completed" ? run.Conclusion : run.Status)</span></td>
+                                <td>@run.CreatedAt.ToLocalTime().ToString("g")</td>
+                                <td><a href="@run.Url" target="_blank" rel="noopener noreferrer">Журнал</a></td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </div>
+</div>
+
+@code {
+    private string? token;
+    private string imageDigest = "";
+    private bool busy;
+    private bool confirmClear;
+    private bool confirmProduction;
+    private string? message;
+    private bool messageIsError;
+    private string? runError;
+    private List<DeploymentService.WorkflowRun> runs = [];
+
+    private bool CanPromote => runs.Any(run => run.Title.StartsWith($"Deploy staging {imageDigest} op:", StringComparison.Ordinal)
+        && run.Status == "completed" && run.Conclusion == "success");
+
+    protected override async Task OnInitializedAsync() => await RefreshRunsAsync();
+
+    private async Task SaveTokenAsync()
+    {
+        if (string.IsNullOrWhiteSpace(token)) return;
+        busy = true;
+        try
+        {
+            await Site.SaveGitHubActionsTokenAsync(token);
+            token = null;
+            await Audit.LogAsync("deployment.token.save", "GitHub Actions token updated");
+            message = "Токен сохранён в зашифрованном виде.";
+            messageIsError = false;
+            await RefreshRunsAsync();
+        }
+        catch (Exception e) { message = "Не удалось сохранить токен: " + e.Message; messageIsError = true; }
+        finally { busy = false; }
+    }
+
+    private async Task ClearTokenAsync()
+    {
+        busy = true;
+        try
+        {
+            await Site.SaveGitHubActionsTokenAsync("");
+            await Audit.LogAsync("deployment.token.clear", "GitHub Actions token removed");
+            message = "Токен GitHub удалён.";
+            messageIsError = false;
+            confirmClear = false;
+            runs = [];
+        }
+        catch (Exception e) { message = "Не удалось удалить токен: " + e.Message; messageIsError = true; }
+        finally { busy = false; }
+    }
+
+    private async Task DispatchAsync(string target)
+    {
+        busy = true;
+        confirmProduction = false;
+        try
+        {
+        var result = await DeploymentControl.DispatchAsync(target, imageDigest, null);
+        message = result.OperationId is { } operation ? $"{result.Message} Код операции: {operation:N}." : result.Message;
+        if (result.Url is not null) message += " Открыть workflow: " + result.Url;
+        messageIsError = !result.Ok;
+        if (result.Ok)
+            await Audit.LogAsync("deployment.dispatch", $"operation:{result.OperationId:N}; target={target}; digest={imageDigest}");
+        await RefreshRunsAsync();
+        }
+        finally { busy = false; }
+    }
+
+    private async Task RefreshRunsAsync()
+    {
+        var (items, error) = await DeploymentControl.RecentRunsAsync();
+        runs = items.ToList();
+        runError = error;
+    }
+}

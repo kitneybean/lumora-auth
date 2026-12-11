@@ -6,9 +6,11 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Lumora.Auth.Core.Entities;
+using Lumora.Auth.Data;
 using Lumora.Auth.Tests.Infrastructure;
 using Lumora.Auth.Web.Builds;
 using Lumora.Contracts;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace Lumora.Auth.Tests;
@@ -55,7 +57,7 @@ public class LauncherApiTests(LumoraAppFactory app)
     }
 
     [Fact]
-    public async Task Server_only_files_and_disabled_servers_are_hidden()
+    public async Task Server_only_files_and_disabled_servers_are_hidden_from_players_but_remain_in_admin_list()
     {
         var client = await AuthorizedClientAsync("Builder2");
         var (buildId, serverId) = await CreateBuildWithServerAsync("Sides pack", "sides.example.com");
@@ -77,6 +79,52 @@ public class LauncherApiTests(LumoraAppFactory app)
             Assert.Null(await s.SaveAsync(server));
         });
         Assert.DoesNotContain(await ServersAsync(client), s => s.Id == serverId);
+        var adminServers = await WithServices<ServerService, List<GameServer>>(s => s.ListAsync());
+        Assert.Contains(adminServers, s => s.Id == serverId && !s.IsEnabled);
+    }
+
+    [Fact]
+    public async Task Test_build_and_files_are_visible_only_to_whitelisted_profiles()
+    {
+        var allowedClient = await AuthorizedClientAsync("TestAllowed");
+        var deniedClient = await AuthorizedClientAsync("TestDenied");
+        var (buildId, _) = await CreateBuildWithServerAsync("Private test pack", "test.example.com");
+        await WithServices<BuildService>(b => b.AddFileAsync(buildId, "mods/draft-only.jar", Bytes("draft-only")));
+        var draftFile = (await WithServices<BuildService, GameBuild?>(b => b.GetAsync(buildId)))!
+            .Files.Single(f => f.Path == "mods/draft-only.jar");
+
+        await app.WithDbAsync(async db =>
+        {
+            var allowedProfileId = await db.Profiles.Where(p => p.Name == "TestAllowed")
+                .Select(p => p.Id).SingleAsync();
+            db.Servers.Add(new GameServer
+            {
+                Name = "Private test server",
+                Address = "test.example.com",
+                Port = 25565,
+                GameBuildId = buildId,
+                IsTestInstance = true,
+                IsEnabled = true,
+                AddToServerList = true,
+                TestWhitelistJson = JsonSerializer.Serialize(
+                    new[] { new TestWhitelistProfileDto(allowedProfileId, "TestAllowed") }, LumoraJson.Options),
+            });
+        });
+
+        var allowedServers = await ServersAsync(allowedClient);
+        Assert.Contains(allowedServers, s => s.Name == "Private test server");
+        Assert.DoesNotContain(await ServersAsync(deniedClient), s => s.Name == "Private test server");
+
+        var allowedManifest = await ManifestAsync(allowedClient, buildId);
+        Assert.Contains(allowedManifest.Files, file => file.Sha1 == draftFile.Sha1);
+        Assert.Contains(allowedManifest.Servers, server => server.Name == "Private test server");
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await deniedClient.GetAsync($"/api/launcher/builds/{buildId}/manifest")).StatusCode);
+
+        Assert.Equal("draft-only", Encoding.UTF8.GetString(
+            await allowedClient.GetByteArrayAsync($"/api/launcher/files/{draftFile.Sha1}")));
+        Assert.Equal(HttpStatusCode.NotFound,
+            (await deniedClient.GetAsync($"/api/launcher/files/{draftFile.Sha1}")).StatusCode);
     }
 
     [Fact]
@@ -93,6 +141,49 @@ public class LauncherApiTests(LumoraAppFactory app)
         var bytes = await client.GetByteArrayAsync($"/api/launcher/files/{sha1}");
         Assert.Equal("jar-a", Encoding.UTF8.GetString(bytes));
         Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync($"/api/launcher/files/{new string('0', 40)}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task Published_files_support_range_requests_for_resumable_downloads()
+    {
+        var client = await AuthorizedClientAsync("RangeDownloader");
+        var (buildId, _) = await CreateBuildWithServerAsync("Range pack", "range.example.com");
+        await WithServices<BuildService>(b => b.PublishAsync(buildId));
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/launcher/files/{Sha1("jar-a")}");
+        request.Headers.Range = new RangeHeaderValue(2, 4);
+        using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+
+        Assert.Equal(HttpStatusCode.PartialContent, response.StatusCode);
+        Assert.Equal(new ContentRangeHeaderValue(2, 4, 5), response.Content.Headers.ContentRange);
+        Assert.Equal("r-a", Encoding.UTF8.GetString(await response.Content.ReadAsByteArrayAsync()));
+    }
+
+    [Fact]
+    public async Task Rollback_publishes_a_new_revision_with_the_selected_immutable_snapshot()
+    {
+        var client = await AuthorizedClientAsync("RollbackViewer");
+        var (buildId, _) = await CreateBuildWithServerAsync("Rollback pack", "rollback.example.com");
+        Assert.Equal(1, await WithServices<BuildService, int>(b => b.PublishAsync(buildId, "tester")));
+        var first = await ManifestAsync(client, buildId);
+        var firstFiles = first.Files.Select(file => file.Sha1).ToArray();
+
+        await WithServices<BuildService>(b => b.AddFileAsync(buildId, "mods/new.jar", Bytes("jar-new")));
+        Assert.Equal(2, await WithServices<BuildService, int>(b => b.PublishAsync(buildId, "tester")));
+        Assert.Contains((await ManifestAsync(client, buildId)).Files, file => file.Path == "mods/new.jar");
+
+        var rollbackRevision = await WithServices<BuildService, int>(b => b.RollbackAsync(buildId, 1, "tester"));
+        Assert.Equal(3, rollbackRevision);
+        var restored = await ManifestAsync(client, buildId);
+        Assert.Equal(rollbackRevision, restored.Revision);
+        Assert.Equal(firstFiles, restored.Files.Select(file => file.Sha1).ToArray());
+        Assert.DoesNotContain(restored.Files, file => file.Path == "mods/new.jar");
+
+        var history = await WithServices<BuildService, List<BuildService.PublishedRevisionSummary>>(b => b.RevisionsAsync(buildId));
+        var rollback = Assert.Single(history, revision => revision.Revision == rollbackRevision);
+        Assert.True(rollback.IsRollback);
+        Assert.Equal(1, rollback.RolledBackFromRevision);
+        Assert.Equal("tester", rollback.PublishedBy);
     }
 
     [Fact]

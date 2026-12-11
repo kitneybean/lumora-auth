@@ -1,5 +1,6 @@
 @inherits LayoutComponentBase
 @layout Lumora.Auth.Web.Components.Layout.MainLayout
+@inject IHostEnvironment HostEnvironment
 
 <div class="lm-side-layout">
     <aside class="lm-sidebar">
@@ -11,9 +12,18 @@
         <NavLink href="admin/players"><Icon Name="players" Size="18" /> Игроки</NavLink>
         <div class="lm-sidebar-title">Система</div>
         <NavLink href="admin/security"><Icon Name="shield" Size="18" /> Безопасность</NavLink>
+        <NavLink href="admin/mcp"><Icon Name="agent" Size="18" /> MCP-доступ</NavLink>
+        <NavLink href="admin/deployments"><Icon Name="agent" Size="18" /> Обновление панели</NavLink>
+        <a href="admin/diagnostics.json"><Icon Name="agent" Size="18" /> Скачать диагностику</a>
         <NavLink href="admin/settings"><Icon Name="cog" Size="18" /> Настройки</NavLink>
     </aside>
     <div class="lm-content">
+        @if (HostEnvironment.IsStaging())
+        {
+            <div class="alert alert-warning" role="status">
+                <strong>Тестовая среда.</strong> Здесь отдельная staging-база данных. Список серверов и аккаунтов production сюда не копируется; пустой список здесь не означает удаление production-данных.
+            </div>
+        }
         @Body
     </div>
 </div>

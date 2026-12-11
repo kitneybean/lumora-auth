@@ -25,6 +25,13 @@ public static class AgentEndpoints
             .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, AgentAuthenticationHandler>(AgentAuthenticationHandler.SchemeName, null);
         services.AddSingleton<AgentConnectionManager>();
         services.AddSingleton<AgentService>();
+        services.AddSingleton<AgentReleaseService>();
+        services.AddHttpClient(nameof(AgentReleaseService), client =>
+        {
+            client.Timeout = TimeSpan.FromSeconds(10);
+            client.DefaultRequestHeaders.UserAgent.ParseAdd("Lumora-Auth-AgentReleaseCheck/1.0");
+            client.DefaultRequestHeaders.Accept.ParseAdd("application/vnd.github+json");
+        });
         services.AddSignalR().AddHubOptions<AgentHub>(o =>
         {
             o.MaximumReceiveMessageSize = 1 << 20;
@@ -39,6 +46,8 @@ public static class AgentEndpoints
     {
         app.MapHub<AgentHub>(HubPath);
         app.MapGet("/agent/install.sh", InstallScript).AllowAnonymous();
+        app.MapGet("/agent/install.ps1", WindowsInstallScript).AllowAnonymous();
+        app.MapGet("/agent/updater-bootstrap.sh", UpdaterBootstrapScript).AllowAnonymous();
 
         var api = app.MapGroup(Prefix).DisableAntiforgery().WithTags("Agent");
         api.MapPost("/register", Register).AllowAnonymous().RequireRateLimiting(YggdrasilEndpoints.AuthRateLimitPolicy);
@@ -70,13 +79,13 @@ public static class AgentEndpoints
             .FirstOrDefaultAsync(s => s.Id == id && s.AgentId == agentId, ct);
         if (server is null)
             return Results.NotFound();
-        if (server.GameBuild is not { IsPublished: true } build)
+        if (server.GameBuild is not { } build || (!server.IsTestInstance && !build.IsPublished))
             return Results.Json(new { error = "У сервера нет опубликованной сборки." }, statusCode: StatusCodes.Status409Conflict);
 
-        // The snapshot from the last publish; builds published before agents existed are read live.
-        var manifest = build.PublishedServerManifestJson is { } json
+        // Test instances intentionally install the current working tree; production uses its frozen publish snapshot.
+        var manifest = !server.IsTestInstance && build.PublishedServerManifestJson is { } json
             ? JsonSerializer.Deserialize<ServerManifestDto>(json, LumoraJson.Options)!
-            : BuildService.ServerManifestOf(build);
+            : BuildService.ServerManifestOf(build, server.IsTestInstance ? build.DraftRevision : null);
         var url = options.Value.PublicUrl.TrimEnd('/');
         var injector = await authlib.GetAsync(ct);
         return Results.Json(manifest with
@@ -110,6 +119,28 @@ public static class AgentEndpoints
             .Replace("__AGENT_REPO__", options.Value.AgentRepository);
         return Results.Text(script, "text/x-shellscript; charset=utf-8");
     }
+
+    private static IResult UpdaterBootstrapScript(IOptions<LumoraOptions> options)
+    {
+        using var stream = typeof(AgentEndpoints).Assembly.GetManifestResourceStream("Lumora.Auth.Web.Agents.updater-bootstrap.sh")
+            ?? throw new InvalidOperationException("updater-bootstrap.sh is not embedded");
+        using var reader = new StreamReader(stream);
+        var script = reader.ReadToEnd().Replace("__AGENT_REPO__", options.Value.AgentRepository);
+        return Results.Text(script, "text/x-shellscript; charset=utf-8");
+    }
+
+    private static IResult WindowsInstallScript(IOptions<LumoraOptions> options)
+    {
+        using var stream = typeof(AgentEndpoints).Assembly.GetManifestResourceStream("Lumora.Auth.Web.Agents.install-agent.ps1")
+            ?? throw new InvalidOperationException("install-agent.ps1 is not embedded");
+        using var reader = new StreamReader(stream);
+        var script = reader.ReadToEnd()
+            .Replace("__SITE_URL__", EscapePowerShellLiteral(options.Value.PublicUrl.TrimEnd('/')), StringComparison.Ordinal)
+            .Replace("__AGENT_REPO__", EscapePowerShellLiteral(options.Value.AgentRepository), StringComparison.Ordinal);
+        return Results.Text(script, "text/plain; charset=utf-8");
+    }
+
+    private static string EscapePowerShellLiteral(string value) => value.Replace("'", "''", StringComparison.Ordinal);
 
     private static string ReadTemplate()
     {

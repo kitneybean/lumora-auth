@@ -2,6 +2,7 @@
 @rendermode InteractiveServer
 @implements IDisposable
 @inject AgentService AgentsService
+@inject AgentReleaseService ReleaseService
 @inject AgentConnectionManager Connections
 @inject Microsoft.Extensions.Options.IOptions<Lumora.Auth.Web.LumoraOptions> Options
 
@@ -13,6 +14,15 @@
     </Actions>
 </AdminNav>
 
+@if (testRoleError is not null)
+{
+    <div class="alert alert-warning" role="alert">@testRoleError</div>
+}
+@if (testRoleMessage is not null)
+{
+    <div class="alert alert-success" role="status">@testRoleMessage</div>
+}
+
 @if (adding)
 {
     <div class="card mb-4 lm-download">
@@ -20,8 +30,15 @@
             <h2 class="h5">Новый агент</h2>
             @if (command is null)
             {
-                <p class="text-body-secondary">Сайт выдаст одноразовую команду установки. Выполните её на Linux-машине, где будет работать игровой сервер (нужны systemd, curl и tar; Java агент поставит сам).</p>
+                <p class="text-body-secondary">Сайт выдаст одноразовую команду установки. Выберите ОС хоста с игровым сервером.</p>
                 <div class="d-flex flex-wrap gap-2 align-items-end">
+                    <div>
+                        <label class="form-label" for="agent-platform">Операционная система</label>
+                        <select id="agent-platform" class="form-select" @bind="newPlatform">
+                            <option value="linux">Linux</option>
+                            <option value="windows">Windows Server</option>
+                        </select>
+                    </div>
                     <div>
                         <label class="form-label" for="agent-name">Название машины</label>
                         <input id="agent-name" class="form-control" @bind="newName" placeholder="Например, main-vps" maxlength="64" />
@@ -32,15 +49,26 @@
             }
             else
             {
-                <p>Выполните на сервере от root (команда действует до <b>@expires?.ToLocalTime().ToString("HH:mm")</b> и только один раз):</p>
+                @if (IsWindows(newPlatform))
+                {
+                    <p>Выполните в PowerShell от имени администратора (токен действует до <b>@expires?.ToLocalTime().ToString("HH:mm")</b> и используется один раз):</p>
+                }
+                else
+                {
+                    <p>Выполните на сервере от root (команда действует до <b>@expires?.ToLocalTime().ToString("HH:mm")</b> и только один раз):</p>
+                }
                 <div class="lm-command">
                     <code>@command</code>
                     <button type="button" class="btn btn-sm btn-outline-secondary" data-copy="@command"><Icon Name="copy" Size="16" /> Скопировать</button>
                 </div>
-                <p class="small text-body-secondary mt-2 mb-0">
-                    Скрипт скачает агента из релизов GitHub (<code>@Options.Value.AgentRepository</code>) с проверкой контрольной суммы,
-                    создаст пользователя <code>lumora</code> и службу <code>lumora-agent</code>. Агент появится в списке ниже через несколько секунд.
-                </p>
+                @if (IsWindows(newPlatform))
+                {
+                    <p class="small text-body-secondary mt-2 mb-0">PowerShell-установщик скачает x64-пакет из <code>@Options.Value.AgentRepository</code>, проверит SHA-256 и GitHub provenance, зарегистрирует агент и создаст службу Windows <code>LumoraAgent</code>. На хосте нужен <a href="https://cli.github.com/" target="_blank" rel="noopener noreferrer">GitHub CLI</a> с поддержкой attestations; вход в GitHub не требуется.</p>
+                }
+                else
+                {
+                    <p class="small text-body-secondary mt-2 mb-0">Скрипт скачает агента из релизов GitHub (<code>@Options.Value.AgentRepository</code>) с проверкой контрольной суммы, создаст пользователя <code>lumora</code> и службу <code>lumora-agent</code>. Агент появится в списке ниже через несколько секунд.</p>
+                }
             }
         </div>
     </div>
@@ -62,7 +90,7 @@ else
     <div class="table-responsive">
         <table class="table align-middle">
             <thead>
-                <tr><th>Агент</th><th>Машина</th><th>Нагрузка</th><th>Серверы</th><th class="text-end"></th></tr>
+                <tr><th>Агент</th><th>Машина</th><th>Нагрузка</th><th>Серверы</th><th>Релиз</th><th class="text-end"></th></tr>
             </thead>
             <tbody>
                 @foreach (var a in agents)
@@ -72,6 +100,7 @@ else
                         <td>
                             <div class="fw-semibold d-flex align-items-center gap-2">
                                 <span class="lm-dot @(session is not null ? "online" : "")"></span> @a.Name
+                                @if (a.IsTestAgent) { <span class="badge text-bg-info">изолированный тестовый агент</span> }
                             </div>
                             <div class="small text-body-secondary">
                                 @if (a.IsRevoked)
@@ -113,11 +142,98 @@ else
                                 <div><a href="admin/servers/@s.Id">@s.Name</a></div>
                             }
                         </td>
+                        <td class="small">
+                            @if (session is not null && latestRelease is not null && AgentReleaseService.IsNewer(a.Version, latestRelease))
+                            {
+                                var asset = AgentReleaseService.CompatibleAsset(a.Os, latestRelease);
+                                <a href="@latestRelease.Url" target="_blank" rel="noopener noreferrer">Доступен @latestRelease.Tag</a>
+                                @if (asset is null)
+                                {
+                                    <div class="text-body-secondary">Нет полного пакета и provenance для этой ОС/архитектуры.</div>
+                                }
+                                else
+                                {
+                                    @if (IsSupportedUpdatePlatform(a.Os))
+                                    {
+                                        @if (IsWindows(a.Os))
+                                        {
+                                            <div class="text-body-secondary">Пакет @asset · проверяются SHA-256 и provenance. Для обновления агент должен работать как служба Windows <code>LumoraAgent</code>.</div>
+                                        }
+                                        else
+                                        {
+                                            <div class="text-body-secondary">Пакет @asset · перед установкой проверяются SHA-256 и provenance.</div>
+                                        }
+                                        if (confirmUpdate == a.Id)
+                                        {
+                                            <button class="btn btn-sm btn-warning mt-1" @onclick="() => UpdateAgentAsync(a)" disabled="@(updating == a.Id)">@(updating == a.Id ? "Передаю запрос…" : "Подтвердить обновление")</button>
+                                            <button class="btn btn-sm btn-link mt-1" @onclick="() => confirmUpdate = null" disabled="@(updating == a.Id)">Отмена</button>
+                                        }
+                                        else
+                                        {
+                                            <button class="btn btn-sm btn-outline-warning mt-1" @onclick="() => confirmUpdate = a.Id">Обновить сейчас</button>
+                                        }
+                                    }
+                                }
+                                @if (updateMessages.TryGetValue(a.Id, out var updateMessage))
+                                {
+                                    <div class="text-body-secondary mt-1">@updateMessage</div>
+                                }
+                                @if (asset is not null && IsLinux(a.Os))
+                                {
+                                    var bootstrapCommand = $"curl -fsSL {Options.Value.PublicUrl.TrimEnd('/')}/agent/updater-bootstrap.sh | sudo bash";
+                                    <details class="mt-1">
+                                        <summary>Одноразово подключить updater</summary>
+                                        <div class="text-body-secondary">Нужно выполнить на этой машине от root. Скрипт проверит подписанный релиз, установит ограниченный helper и перезапустит агент.</div>
+                                        <div class="lm-command mt-1"><code>@bootstrapCommand</code><button class="btn btn-sm btn-outline-secondary" data-copy="@bootstrapCommand">Скопировать</button></div>
+                                    </details>
+                                }
+                                else if (asset is not null && IsWindows(a.Os))
+                                {
+                                    <div class="text-body-secondary mt-1">Если агент работает в консоли, установите его как службу <code>LumoraAgent</code> перед удалённым обновлением. Обновление проверяет подпись пакета и откатывает бинарник при неудачном запуске.</div>
+                                }
+                                else
+                                {
+                                    <div class="text-body-secondary">Пакет @asset · удалённое обновление для этой платформы пока не реализовано.</div>
+                                }
+                            }
+                            else if (session is not null)
+                            {
+                                <span class="text-body-secondary">Актуально</span>
+                            }
+                            else
+                            {
+                                <span class="text-body-secondary">—</span>
+                            }
+                        </td>
                         <td class="text-end text-nowrap">
                             @if (!a.IsRevoked)
                             {
+                                <div class="mb-1">
+                                    @if (confirmTestRole == a.Id)
+                                    {
+                                        <div class="alert alert-info small text-start p-2 mb-1">
+                                            @(a.IsTestAgent
+                                                ? "После снятия роли агент больше нельзя будет назначать для новых тестовых серверов."
+                                                : "Назначайте тестовым только отдельный systemd-сервис с Delegate=yes. Он будет запускать тестовые серверы и не сможет управлять production-серверами.")
+                                        </div>
+                                        <button class="btn btn-sm btn-outline-primary" disabled="@savingTestRole" @onclick="() => SetTestRoleAsync(a)">Подтвердить</button>
+                                        <button class="btn btn-sm btn-outline-secondary" disabled="@savingTestRole" @onclick="() => confirmTestRole = null">Отмена</button>
+                                    }
+                                    else
+                                    {
+                                        <button class="btn btn-sm btn-outline-info" @onclick="() => { confirmTestRole = a.Id; testRoleError = null; testRoleMessage = null; }">
+                                            @(a.IsTestAgent ? "Снять роль тестового" : "Назначить тестовым")
+                                        </button>
+                                    }
+                                </div>
                                 @if (confirm == a.Id)
                                 {
+                                    @if (a.Servers.Count > 0)
+                                    {
+                                        <div class="alert alert-warning small text-start p-2 mb-1">
+                                            Отзыв отключит управление серверами, но не удалит их или миры: <strong>@string.Join(", ", a.Servers.Select(server => server.Name))</strong>.
+                                        </div>
+                                    }
                                     <button class="btn btn-sm btn-danger" @onclick="() => RevokeAsync(a)">Точно отозвать</button>
                                     <button class="btn btn-sm btn-outline-secondary" @onclick="() => confirm = null">Нет</button>
                                 }
@@ -143,27 +259,109 @@ else
     [CascadingParameter] private Task<AuthenticationState>? AuthState { get; set; }
 
     private List<Agent>? agents;
+    private AgentReleaseInfo? latestRelease;
     private bool adding;
     private string newName = "";
+    private string newPlatform = "linux";
     private string? command;
     private DateTimeOffset? expires;
     private Guid? confirm;
+    private Guid? confirmTestRole;
+    private Guid? confirmUpdate;
+    private Guid? updating;
+    private bool savingTestRole;
+    private string? testRoleError;
+    private string? testRoleMessage;
+    private readonly Dictionary<Guid, string> updateMessages = [];
+    private readonly Dictionary<Guid, PendingAgentUpdate> pendingAgentUpdates = [];
     private string? actor;
+
+    private sealed class PendingAgentUpdate(string targetVersion)
+    {
+        public string TargetVersion { get; } = targetVersion;
+        public DateTimeOffset RequestedAt { get; } = DateTimeOffset.UtcNow;
+        public bool SawDisconnect { get; set; }
+    }
 
     protected override async Task OnInitializedAsync()
     {
         actor = AuthState is null ? null : (await AuthState).User.Identity?.Name;
         Connections.AgentChanged += OnAgentChanged;
-        await ReloadAsync();
+        await Task.WhenAll(ReloadAsync(), CheckReleaseAsync());
     }
 
     private async Task ReloadAsync() => agents = await AgentsService.ListAsync();
 
-    private void OnAgentChanged(Guid _) => InvokeAsync(async () =>
+    private async Task CheckReleaseAsync() => latestRelease = await ReleaseService.LatestAsync();
+
+    private void OnAgentChanged(Guid agentId) => InvokeAsync(async () =>
     {
         await ReloadAsync();
+        ReconcileUpdate(agentId);
         StateHasChanged();
     });
+
+    private void ReconcileUpdate(Guid agentId)
+    {
+        if (!pendingAgentUpdates.TryGetValue(agentId, out var pending))
+            return;
+        if (!Connections.IsOnline(agentId))
+        {
+            pending.SawDisconnect = true;
+            updateMessages[agentId] = $"Агент перезапускается после запроса обновления до {pending.TargetVersion}…";
+            return;
+        }
+
+        var agent = agents?.FirstOrDefault(item => item.Id == agentId);
+        if (agent?.Version is not { Length: > 0 } version)
+            return;
+        if (string.Equals(NormalizeVersion(version), pending.TargetVersion, StringComparison.Ordinal))
+        {
+            updateMessages[agentId] = $"Обновление до {pending.TargetVersion} подтверждено после переподключения агента.";
+            pendingAgentUpdates.Remove(agentId);
+        }
+        else if (pending.SawDisconnect)
+        {
+            updateMessages[agentId] = $"Агент переподключился с версией {version}; запрошенная {pending.TargetVersion} не установлена. Вероятен rollback. {UpdateLogHint(agent, pending.TargetVersion)}";
+            pendingAgentUpdates.Remove(agentId);
+        }
+        else if (DateTimeOffset.UtcNow - pending.RequestedAt > TimeSpan.FromMinutes(2))
+        {
+            updateMessages[agentId] = $"За 2 минуты агент не перешёл на {pending.TargetVersion}; сейчас установлена {version}. {UpdateLogHint(agent, pending.TargetVersion)}";
+            pendingAgentUpdates.Remove(agentId);
+        }
+    }
+
+    private async Task SetTestRoleAsync(Agent agent)
+    {
+        savingTestRole = true;
+        testRoleError = null;
+        testRoleMessage = null;
+        try
+        {
+            var enable = !agent.IsTestAgent;
+            testRoleError = await AgentsService.SetTestAgentAsync(agent.Id, enable, actor);
+            confirmTestRole = null;
+            if (testRoleError is null)
+            {
+                await ReloadAsync();
+                testRoleMessage = enable
+                    ? $"Агент «{agent.Name}» назначен изолированным тестовым."
+                    : $"Роль тестового агента снята с «{agent.Name}».";
+            }
+        }
+        finally
+        {
+            savingTestRole = false;
+        }
+    }
+
+    private static string UpdateLogHint(Agent? agent, string version) => IsWindows(agent?.Os)
+        ? $"Журнал Windows-updater: C:\\ProgramData\\LumoraAgent\\update-v{version}.log."
+        : $"Задача: systemctl status {UpdateUnitName(version)}; журнал: journalctl -u {UpdateUnitName(version)}.";
+
+    private static string UpdateUnitName(string version) =>
+        $"lumora-agent-update-v{version.Replace('.', '-')}.service";
 
     private async Task CreateTokenAsync()
     {
@@ -172,9 +370,22 @@ else
         var url = Options.Value.PublicUrl.TrimEnd('/');
         // Only harmless characters go into a command the admin pastes into a root shell.
         var safe = new string(newName.Where(c => char.IsLetterOrDigit(c) || c is '-' or '_' or '.' or ' ').ToArray()).Trim();
-        var name = safe.Length == 0 ? "" : $" --name '{safe}'";
-        command = $"curl -fsSL {url}/agent/install.sh | sudo bash -s -- --token {token}{name}";
+        if (IsWindows(newPlatform))
+        {
+            var name = safe.Length == 0 ? "" : $" -Name '{safe}'";
+            var installerUrl = $"{url}/agent/install.ps1".Replace("'", "''", StringComparison.Ordinal);
+            command = $"$ErrorActionPreference = 'Stop'; $installer = Join-Path $env:TEMP 'lumora-agent-install.ps1'; try {{ Invoke-WebRequest -UseBasicParsing -Uri '{installerUrl}' -OutFile $installer; & $installer -Token '{token}'{name} }} finally {{ Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue }}";
+        }
+        else
+        {
+            var name = safe.Length == 0 ? "" : $" --name '{safe}'";
+            command = $"curl -fsSL {url}/agent/install.sh | sudo bash -s -- --token {token}{name}";
+        }
     }
+
+    private static bool IsLinux(string? os) => os?.Contains("linux", StringComparison.OrdinalIgnoreCase) == true;
+    private static bool IsWindows(string? os) => os?.Contains("windows", StringComparison.OrdinalIgnoreCase) == true;
+    private static bool IsSupportedUpdatePlatform(string? os) => IsLinux(os) || IsWindows(os);
 
     private async Task RevokeAsync(Agent a)
     {
@@ -189,7 +400,35 @@ else
         await ReloadAsync();
     }
 
+    private async Task UpdateAgentAsync(Agent a)
+    {
+        if (latestRelease is null || updating is not null)
+            return;
+        updating = a.Id;
+        confirmUpdate = null;
+        updateMessages.Remove(a.Id);
+        try
+        {
+            var result = await AgentsService.UpdateAgentAsync(a.Id, latestRelease.Tag, actor);
+            if (result.Ok)
+            {
+                var targetVersion = latestRelease.Version.ToString(3);
+                pendingAgentUpdates[a.Id] = new PendingAgentUpdate(targetVersion);
+                updateMessages[a.Id] = $"Запрос принят; ожидаю переподключение с версией {targetVersion}.";
+                ReconcileUpdate(a.Id);
+            }
+            else
+                updateMessages[a.Id] = result.Error ?? "Агент отклонил запрос.";
+        }
+        finally
+        {
+            updating = null;
+        }
+    }
+
     private static string FormatMb(long mb) => mb >= 1024 ? $"{mb / 1024.0:0.#} ГБ" : $"{mb} МБ";
+
+    private static string NormalizeVersion(string version) => version.Trim().TrimStart('v', 'V');
 
     public void Dispose() => Connections.AgentChanged -= OnAgentChanged;
 }

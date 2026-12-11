@@ -11,6 +11,8 @@ public class LumoraDbContext(DbContextOptions<LumoraDbContext> options)
     public DbSet<Texture> Textures => Set<Texture>();
     public DbSet<YggdrasilToken> Tokens => Set<YggdrasilToken>();
     public DbSet<GameBuild> Builds => Set<GameBuild>();
+    public DbSet<BuildTestRun> BuildTestRuns => Set<BuildTestRun>();
+    public DbSet<PublishedBuildRevision> BuildRevisions => Set<PublishedBuildRevision>();
     public DbSet<BuildFile> BuildFiles => Set<BuildFile>();
     public DbSet<GameServer> Servers => Set<GameServer>();
     public DbSet<SiteSettings> SiteSettings => Set<SiteSettings>();
@@ -18,6 +20,7 @@ public class LumoraDbContext(DbContextOptions<LumoraDbContext> options)
     public DbSet<AuditEvent> AuditEvents => Set<AuditEvent>();
     public DbSet<Agent> Agents => Set<Agent>();
     public DbSet<AgentJoinToken> AgentJoinTokens => Set<AgentJoinToken>();
+    public DbSet<McpAccessKey> McpAccessKeys => Set<McpAccessKey>();
 
     protected override void OnModelCreating(ModelBuilder builder)
     {
@@ -64,6 +67,7 @@ public class LumoraDbContext(DbContextOptions<LumoraDbContext> options)
             e.Property(b => b.Name).HasMaxLength(128);
             e.Property(b => b.MinecraftVersion).HasMaxLength(32);
             e.Property(b => b.LoaderVersion).HasMaxLength(64);
+            e.Property(b => b.DraftRevision).HasDefaultValue(1);
             e.Property(b => b.Loader).HasConversion<string>().HasMaxLength(16);
             e.Ignore(b => b.HasUnpublishedChanges);
             e.Property(b => b.PublishedManifestJson).HasColumnType("jsonb");
@@ -119,6 +123,7 @@ public class LumoraDbContext(DbContextOptions<LumoraDbContext> options)
             e.Property(s => s.SmtpUsername).HasMaxLength(255);
             e.Property(s => s.MailFromAddress).HasMaxLength(255);
             e.Property(s => s.MailFromName).HasMaxLength(128);
+            e.Property(s => s.GitHubActionsTokenProtected).HasMaxLength(4096);
             e.Property(s => s.SmtpSecurity).HasConversion<string>().HasMaxLength(16);
         });
 
@@ -126,6 +131,7 @@ public class LumoraDbContext(DbContextOptions<LumoraDbContext> options)
         {
             e.HasKey(s => s.Id);
             e.Property(s => s.Name).HasMaxLength(128);
+            e.Property(s => s.TestWhitelistJson).HasColumnType("jsonb");
             e.Property(s => s.Address).HasMaxLength(255);
             e.Ignore(s => s.ConnectionString);
             e.HasOne(s => s.GameBuild).WithMany(b => b.Servers).HasForeignKey(s => s.GameBuildId)
@@ -137,6 +143,22 @@ public class LumoraDbContext(DbContextOptions<LumoraDbContext> options)
             e.Property(s => s.BackupTimes).HasMaxLength(200);
             e.Property(s => s.ServerProperties).HasMaxLength(8000);
             e.Property(s => s.EulaAcceptedBy).HasMaxLength(256);
+        });
+
+        builder.Entity<BuildTestRun>(e =>
+        {
+            e.HasKey(r => r.Id);
+            e.Property(r => r.Details).HasMaxLength(2000);
+            e.HasIndex(r => new { r.GameBuildId, r.DraftRevision, r.Passed });
+        });
+
+        builder.Entity<PublishedBuildRevision>(e =>
+        {
+            e.HasKey(r => new { r.GameBuildId, r.Revision });
+            e.Property(r => r.ClientManifestJson).HasColumnType("jsonb");
+            e.Property(r => r.ServerManifestJson).HasColumnType("jsonb");
+            e.Property(r => r.PublishedBy).HasMaxLength(256);
+            e.HasOne<GameBuild>().WithMany().HasForeignKey(r => r.GameBuildId).OnDelete(DeleteBehavior.Cascade);
         });
 
         builder.Entity<Agent>(e =>
@@ -159,6 +181,16 @@ public class LumoraDbContext(DbContextOptions<LumoraDbContext> options)
             e.HasIndex(t => t.TokenHash).IsUnique();
             e.Property(t => t.Name).HasMaxLength(64);
             e.Property(t => t.CreatedBy).HasMaxLength(256);
+        });
+
+        builder.Entity<McpAccessKey>(e =>
+        {
+            e.HasKey(k => k.Id);
+            e.Property(k => k.Name).HasMaxLength(64);
+            e.Property(k => k.TokenHash).HasMaxLength(64);
+            e.HasIndex(k => k.TokenHash).IsUnique();
+            e.Property(k => k.CreatedBy).HasMaxLength(256);
+            e.HasIndex(k => new { k.RevokedAt, k.ExpiresAt });
         });
     }
 

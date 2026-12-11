@@ -50,10 +50,32 @@ public sealed class FileHashIndex
 
     public void Forget(string relativePath) => _entries.Remove(relativePath);
 
+    /// <summary>Stores a hash already verified by the caller, avoiding a redundant full-file hash next sync.</summary>
+    public void Remember(string relativePath, string sha1)
+    {
+        var full = Path.Combine(_root, relativePath);
+        var info = new FileInfo(full);
+        if (!info.Exists)
+            return;
+        _entries[relativePath] = new Entry(info.Length, info.LastWriteTimeUtc.Ticks, sha1);
+    }
+
     public void Save()
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_indexPath)!);
-        File.WriteAllText(_indexPath, JsonSerializer.Serialize(_entries));
+        var directory = Path.GetDirectoryName(_indexPath)!;
+        Directory.CreateDirectory(directory);
+        var temporary = Path.Combine(directory, Path.GetFileName(_indexPath) + ".tmp-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            File.WriteAllText(temporary, JsonSerializer.Serialize(_entries));
+            File.Move(temporary, _indexPath, overwrite: true);
+        }
+        finally
+        {
+            try { File.Delete(temporary); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     public static string FileSha1(string path)

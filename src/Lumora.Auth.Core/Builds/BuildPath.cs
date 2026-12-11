@@ -6,7 +6,7 @@ namespace Lumora.Auth.Core.Builds;
 public static class BuildPath
 {
     /// <summary>Folders/files the launcher manages itself and builds must not ship.</summary>
-    private static readonly string[] Reserved = ["saves", "screenshots", "logs", "crash-reports", "servers.dat", "launcher_profiles.json"];
+    private static readonly string[] Reserved = ["saves", "screenshots", "logs", "crash-reports", "servers.dat", "launcher_profiles.json", ".lumora"];
 
     /// <summary>
     /// Normalizes to forward slashes without leading "./" or "/". Returns null when the path is unsafe

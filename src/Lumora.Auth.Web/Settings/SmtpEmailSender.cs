@@ -55,8 +55,15 @@ public sealed class SmtpEmailSender(SiteSettingsService settings, ILogger<SmtpEm
 
     private static async Task SendAsync(SiteSettings s, string? password, string to, string subject, string html, CancellationToken ct)
     {
+        var fromAddress = s.MailFromAddress?.Trim();
+        if (string.IsNullOrWhiteSpace(fromAddress))
+            throw new InvalidOperationException("Укажите адрес отправителя в настройках почты.");
+        var smtpHost = s.SmtpHost?.Trim();
+        if (string.IsNullOrWhiteSpace(smtpHost))
+            throw new InvalidOperationException("Укажите SMTP-сервер в настройках почты.");
+
         var message = new MimeMessage();
-        message.From.Add(new MailboxAddress(s.MailFromName ?? s.ServerName, s.MailFromAddress));
+        message.From.Add(new MailboxAddress(s.MailFromName ?? s.ServerName, fromAddress));
         message.To.Add(MailboxAddress.Parse(to));
         message.Subject = subject;
         message.Body = new BodyBuilder { HtmlBody = html, TextBody = StripTags(html) }.ToMessageBody();
@@ -70,7 +77,7 @@ public sealed class SmtpEmailSender(SiteSettingsService settings, ILogger<SmtpEm
         };
         try
         {
-            await client.ConnectAsync(s.SmtpHost, s.SmtpPort, security, ct);
+            await client.ConnectAsync(smtpHost, s.SmtpPort, security, ct);
             if (!string.IsNullOrEmpty(s.SmtpUsername))
                 await client.AuthenticateAsync(s.SmtpUsername, password ?? "", ct);
             await client.SendAsync(message, ct);
@@ -86,7 +93,7 @@ public sealed class SmtpEmailSender(SiteSettingsService settings, ILogger<SmtpEm
         }
         catch (Exception e) when (e is System.Net.Sockets.SocketException or TimeoutException or OperationCanceledException && !ct.IsCancellationRequested)
         {
-            throw new InvalidOperationException($"Не удалось подключиться к {s.SmtpHost}:{s.SmtpPort}. Проверьте адрес и порт.", e);
+            throw new InvalidOperationException($"Не удалось подключиться к {smtpHost}:{s.SmtpPort}. Проверьте адрес и порт.", e);
         }
     }
 

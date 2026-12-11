@@ -21,8 +21,8 @@
     <ValidationSummary class="text-danger" role="alert" />
     <div class="mb-4">
         <label for="Input.Email" class="form-label">E-mail</label>
-        <InputText @bind-Value="Input.Email" id="Input.Email" class="form-control" aria-required="true" placeholder="name@example.com" />
-        <ValidationMessage For="() => Input.Email" class="text-danger" />
+        <InputText @bind-Value="Input.Email" id="Input.Email" class="form-control" aria-required="true" aria-describedby="resend-email-error" placeholder="name@example.com" />
+        <FieldValidationMessage For="() => Input.Email" Id="resend-email-error" />
     </div>
     <button type="submit" class="w-100 btn btn-lg btn-primary">Отправить</button>
 </EditForm>
@@ -60,8 +60,8 @@
 
     private sealed class InputModel
     {
-        [Required]
-        [EmailAddress]
+        [Required(ErrorMessage = "Укажите e-mail.")]
+        [EmailAddress(ErrorMessage = "Проверьте формат e-mail.")]
         public string Email { get; set; } = "";
     }
 }

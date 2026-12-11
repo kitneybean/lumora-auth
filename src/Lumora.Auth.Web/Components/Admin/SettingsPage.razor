@@ -35,6 +35,11 @@
                     <label class="form-check-label" for="reg-open">Регистрация открыта</label>
                 </div>
                 <div class="form-check form-switch mb-1">
+                    <input class="form-check-input" type="checkbox" id="winter-accent" @bind="s.WinterAccentEnabled" />
+                    <label class="form-check-label" for="winter-accent">Зимнее оформление публичного сайта</label>
+                </div>
+                <div class="form-text mb-2">Включайте и выключайте акцент вручную. Изменение применяется после сохранения настроек.</div>
+                <div class="form-check form-switch mb-1">
                     <input class="form-check-input" type="checkbox" id="confirm" @bind="s.RequireConfirmedEmail" />
                     <label class="form-check-label" for="confirm">Подтверждать e-mail при регистрации</label>
                 </div>

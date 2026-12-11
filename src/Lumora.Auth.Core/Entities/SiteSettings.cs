@@ -22,6 +22,9 @@ public class SiteSettings
 
     public bool RegistrationOpen { get; set; } = true;
 
+    /// <summary>Enables winter visual accents on the public site until disabled by an administrator.</summary>
+    public bool WinterAccentEnabled { get; set; }
+
     /// <summary>New players must confirm their e-mail before logging in (needs working mail).</summary>
     public bool RequireConfirmedEmail { get; set; }
 
@@ -43,6 +46,9 @@ public class SiteSettings
 
     /// <summary>Password encrypted with ASP.NET Data Protection (never stored in plain text).</summary>
     public string? SmtpPasswordProtected { get; set; }
+
+    /// <summary>GitHub Actions dispatch credential encrypted with ASP.NET Data Protection.</summary>
+    public string? GitHubActionsTokenProtected { get; set; }
 
     public string? MailFromAddress { get; set; }
 

@@ -19,7 +19,7 @@ namespace Lumora.Auth.Data.Migrations
 #pragma warning disable 612, 618
             modelBuilder
                 .HasAnnotation("Npgsql:CollationDefinition:und-ci", "und-u-ks-level2,und-u-ks-level2,icu,False")
-                .HasAnnotation("ProductVersion", "10.0.12")
+                .HasAnnotation("ProductVersion", "10.0.16")
                 .HasAnnotation("Relational:MaxIdentifierLength", 63);
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
@@ -45,6 +45,9 @@ namespace Lumora.Auth.Data.Migrations
                         .HasColumnType("character varying(128)");
 
                     b.Property<bool>("IsRevoked")
+                        .HasColumnType("boolean");
+
+                    b.Property<bool>("IsTestAgent")
                         .HasColumnType("boolean");
 
                     b.Property<string>("KeyHash")
@@ -214,6 +217,42 @@ namespace Lumora.Auth.Data.Migrations
                     b.ToTable("BuildFiles");
                 });
 
+            modelBuilder.Entity("Lumora.Auth.Core.Entities.BuildTestRun", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CompletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Details")
+                        .IsRequired()
+                        .HasMaxLength(2000)
+                        .HasColumnType("character varying(2000)");
+
+                    b.Property<int>("DraftRevision")
+                        .HasColumnType("integer");
+
+                    b.Property<Guid>("GameBuildId")
+                        .HasColumnType("uuid");
+
+                    b.Property<bool>("Passed")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTimeOffset>("StartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<Guid>("TestServerId")
+                        .HasColumnType("uuid");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("GameBuildId", "DraftRevision", "Passed");
+
+                    b.ToTable("BuildTestRuns");
+                });
+
             modelBuilder.Entity("Lumora.Auth.Core.Entities.GameBuild", b =>
                 {
                     b.Property<Guid>("Id")
@@ -225,6 +264,11 @@ namespace Lumora.Auth.Data.Migrations
 
                     b.Property<string>("Description")
                         .HasColumnType("text");
+
+                    b.Property<int>("DraftRevision")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("integer")
+                        .HasDefaultValue(1);
 
                     b.Property<bool>("IsPublished")
                         .HasColumnType("boolean");
@@ -266,6 +310,9 @@ namespace Lumora.Auth.Data.Migrations
 
                     b.Property<int>("RecommendedMemoryMb")
                         .HasColumnType("integer");
+
+                    b.Property<bool>("RequirePassedTestBeforePublish")
+                        .HasColumnType("boolean");
 
                     b.Property<int>("Revision")
                         .HasColumnType("integer");
@@ -334,6 +381,9 @@ namespace Lumora.Auth.Data.Migrations
                     b.Property<bool>("IsEnabled")
                         .HasColumnType("boolean");
 
+                    b.Property<bool>("IsTestInstance")
+                        .HasColumnType("boolean");
+
                     b.Property<int>("MemoryMb")
                         .HasColumnType("integer");
 
@@ -355,6 +405,12 @@ namespace Lumora.Auth.Data.Migrations
 
                     b.Property<int>("SortOrder")
                         .HasColumnType("integer");
+
+                    b.Property<DateTimeOffset?>("TestExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("TestWhitelistJson")
+                        .HasColumnType("jsonb");
 
                     b.HasKey("Id");
 
@@ -411,6 +467,49 @@ namespace Lumora.Auth.Data.Migrations
                     b.ToTable("IpRules");
                 });
 
+            modelBuilder.Entity("Lumora.Auth.Core.Entities.McpAccessKey", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("CreatedBy")
+                        .IsRequired()
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<DateTimeOffset>("ExpiresAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("LastUsedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("Name")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset?>("RevokedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("TokenHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TokenHash")
+                        .IsUnique();
+
+                    b.HasIndex("RevokedAt", "ExpiresAt");
+
+                    b.ToTable("McpAccessKeys");
+                });
+
             modelBuilder.Entity("Lumora.Auth.Core.Entities.PlayerProfile", b =>
                 {
                     b.Property<Guid>("Id")
@@ -454,10 +553,48 @@ namespace Lumora.Auth.Data.Migrations
                     b.ToTable("Profiles");
                 });
 
+            modelBuilder.Entity("Lumora.Auth.Core.Entities.PublishedBuildRevision", b =>
+                {
+                    b.Property<Guid>("GameBuildId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("Revision")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ClientManifestJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb");
+
+                    b.Property<bool>("IsRollback")
+                        .HasColumnType("boolean");
+
+                    b.Property<DateTimeOffset>("PublishedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("PublishedBy")
+                        .HasMaxLength(256)
+                        .HasColumnType("character varying(256)");
+
+                    b.Property<int?>("RolledBackFromRevision")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("ServerManifestJson")
+                        .IsRequired()
+                        .HasColumnType("jsonb");
+
+                    b.HasKey("GameBuildId", "Revision");
+
+                    b.ToTable("BuildRevisions");
+                });
+
             modelBuilder.Entity("Lumora.Auth.Core.Entities.SiteSettings", b =>
                 {
                     b.Property<int>("Id")
                         .HasColumnType("integer");
+
+                    b.Property<string>("GitHubActionsTokenProtected")
+                        .HasMaxLength(4096)
+                        .HasColumnType("character varying(4096)");
 
                     b.Property<string>("MailFromAddress")
                         .HasMaxLength(255)
@@ -508,6 +645,9 @@ namespace Lumora.Auth.Data.Migrations
 
                     b.Property<DateTimeOffset>("UpdatedAt")
                         .HasColumnType("timestamp with time zone");
+
+                    b.Property<bool>("WinterAccentEnabled")
+                        .HasColumnType("boolean");
 
                     b.HasKey("Id");
 
@@ -860,6 +1000,15 @@ namespace Lumora.Auth.Data.Migrations
                     b.HasOne("Lumora.Auth.Data.ApplicationUser", null)
                         .WithOne("Profile")
                         .HasForeignKey("Lumora.Auth.Core.Entities.PlayerProfile", "UserId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
+                });
+
+            modelBuilder.Entity("Lumora.Auth.Core.Entities.PublishedBuildRevision", b =>
+                {
+                    b.HasOne("Lumora.Auth.Core.Entities.GameBuild", null)
+                        .WithMany()
+                        .HasForeignKey("GameBuildId")
                         .OnDelete(DeleteBehavior.Cascade)
                         .IsRequired();
                 });

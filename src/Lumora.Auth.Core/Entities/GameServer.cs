@@ -30,6 +30,15 @@ public class GameServer
 
     public bool IsEnabled { get; set; } = true;
 
+    /// <summary>Hidden isolated validation instance. It gets its own agent directory and is never published to players.</summary>
+    public bool IsTestInstance { get; set; }
+
+    /// <summary>JSON list of profile UUID/name pairs allowed to see and join this test server.</summary>
+    public string? TestWhitelistJson { get; set; }
+
+    /// <summary>Optional renewable test lease; expiry stops the process but preserves its files.</summary>
+    public DateTimeOffset? TestExpiresAt { get; set; }
+
     // ---- Managed by Lumora Agent (all optional: a server can also be just an address) ----
 
     /// <summary>Agent that installs and runs this server; null for servers run by hand.</summary>

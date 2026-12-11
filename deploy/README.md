@@ -1,0 +1,42 @@
+# Deploying Lumora Auth candidates
+
+This workflow builds immutable container candidates and can deploy them to the isolated staging slot. Production promotion is a separate manual action. It does not create a GitHub Release, tag, or launcher update.
+
+## Host prerequisites
+
+Prepare a Linux host with Docker Engine and the Compose plugin. Keep this runner dedicated to the Lumora repository: membership in the Docker group grants root-equivalent access to that host. Do not run untrusted pull-request jobs on it.
+
+1. Install a repository-scoped GitHub Actions self-hosted runner as a service. Add the custom label `lumora-deploy` and make sure the service account can run `docker compose`.
+2. On the host, copy `.env.example` to `.env`, set unique credentials and `LUMORA_TRUSTED_PROXY` to the exact NPM source IP seen by the app, and protect the file (`chmod 600 .env`). Production values and volumes stay in this existing deploy directory.
+3. Set repository or environment variables `LUMORA_DEPLOY_ROOT` to the absolute directory containing the live `docker-compose.yml`, and `LUMORA_DEPLOY_STATE_DIR` to a persistent directory writable by the runner (for example `/var/lib/lumora-deploy`). Keep backups on a separate disk or off-host as well.
+4. In **Settings → Environments**, create `staging` and `production`. Add a required reviewer to `production`, disable self-review where available, and prevent administrator bypass if the repository plan supports it. Configure the same two variables in both environments.
+5. Make the GHCR image package visible to the repository's `GITHUB_TOKEN` with read access. Configure the panel's GitHub token only for the fixed repository/workflow and minimum required Actions permissions.
+
+The production Compose project is pinned to `lumora-auth`, matching the existing host and its `lumora-auth_db-data` and `lumora-auth_lumora-data` volumes. Keep this project name when updating the live Compose file; changing it creates fresh, empty volumes that make existing servers and files appear missing. Deployment, backup, staging and restore scripts explicitly use `-p lumora-auth`. Never run `docker compose down -v` against production.
+
+## Candidate and staging flow
+
+1. From the trusted `main` branch, manually run **Build Lumora Auth candidate image** with a full commit SHA already reachable from `main`. The job runs `dotnet test`, publishes an image addressed by digest, and writes its immutable reference to the job summary.
+2. In **Admin → Deployments**, select that `ghcr.io/kitneybean/lumora-auth@sha256:…` digest and deploy to `staging`. The runner uses a separate PostgreSQL database and `/data` volume, binds staging to `127.0.0.1:8081`, and records the digest only after `/healthz` is healthy.
+3. Validate the candidate from the host with `curl -fsS http://127.0.0.1:8081/healthz`, then exercise login, launcher metadata, file download/range requests, and an isolated test server. Do not put real player data in staging.
+
+### Local isolated staging with Docker
+
+For local UI, MCP, and upload checks, build the current working tree and use the staging profile with a separate Compose project:
+
+```bash
+cp deploy/.env.example deploy/.env.staging.local
+# Set unique POSTGRES_PASSWORD and STAGING_POSTGRES_PASSWORD values,
+# STAGING_ADMIN_EMAIL, STAGING_ADMIN_PASSWORD, and LUMORA_STAGING_IMAGE=lumora-auth:staging-local.
+docker build -t lumora-auth:staging-local -f src/Lumora.Auth.Web/Dockerfile .
+docker compose -p lumora-staging-local --env-file deploy/.env.staging.local -f deploy/docker-compose.yml --profile staging up -d db-staging web-staging
+curl -fsS http://127.0.0.1:8081/healthz
+```
+
+The staging profile binds only to loopback and uses named volumes prefixed with `lumora-staging-local`. Stop it with the same Compose arguments and `down`; omit `-v` to preserve its database and files. Never use production credentials or data in this profile.
+
+## Production promotion and rollback rehearsal
+
+Promotion accepts only the exact digest recorded as healthy in staging. The host takes PostgreSQL and `/data` backups before replacing the web image, then checks `/healthz`; failure restores the previous image. On a non-production clone, deliberately promote an image that fails health-check and verify the previous image returns healthy and both backups remain usable. Record the run URL, digest, backup paths, and observed rollback result.
+
+Do not use the production environment until a staging rehearsal succeeds. A GitHub environment approval is still required for every production run; no release or deployment is published automatically by this repository guide.

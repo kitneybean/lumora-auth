@@ -1,4 +1,5 @@
 using Lumora.Shared.Packs;
+using System.Data;
 using System.IO.Compression;
 using System.Text.Json;
 using Lumora.Auth.Core.Builds;
@@ -13,7 +14,8 @@ namespace Lumora.Auth.Web.Builds;
 /// <summary>Admin operations on builds and their files. Uses short-lived contexts (safe for Blazor Server).</summary>
 public sealed class BuildService(
     IDbContextFactory<LumoraDbContext> dbFactory, BuildFileStore store, TimeProvider time,
-    IHttpClientFactory httpFactory, Microsoft.Extensions.Caching.Memory.IMemoryCache cache, Agents.AgentService agents)
+    IHttpClientFactory httpFactory, Microsoft.Extensions.Caching.Memory.IMemoryCache cache, Agents.AgentService agents,
+    ILogger<BuildService> logger)
 {
     private const int MaxImportFiles = 20_000;
     private const long MaxImportEntryBytes = 1024L * 1024 * 1024;
@@ -26,6 +28,51 @@ public sealed class BuildService(
         int Revision, bool IsPublished, bool HasUnpublishedChanges, int FileCount, long TotalSize, int ServerCount);
 
     public sealed record AddResult(int Added, int Updated, IReadOnlyList<string> Skipped);
+
+    public sealed record TestRunSummary(Guid Id, Guid TestServerId, int DraftRevision, bool Passed, DateTimeOffset StartedAt, DateTimeOffset CompletedAt, string Details);
+    public sealed record PublishedRevisionSummary(int Revision, DateTimeOffset PublishedAt, string? PublishedBy, bool IsRollback, int? RolledBackFromRevision);
+
+    public async Task<List<PublishedRevisionSummary>> RevisionsAsync(Guid buildId, CancellationToken ct = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        return await db.BuildRevisions.AsNoTracking().Where(r => r.GameBuildId == buildId)
+            .OrderByDescending(r => r.Revision).Take(30)
+            .Select(r => new PublishedRevisionSummary(r.Revision, r.PublishedAt, r.PublishedBy, r.IsRollback, r.RolledBackFromRevision))
+            .ToListAsync(ct);
+    }
+
+    public async Task<bool> RecordTestRunAsync(Guid buildId, Guid testServerId, int draftRevision, bool passed, DateTimeOffset startedAt, string details, CancellationToken ct = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        var build = await db.Builds.FirstOrDefaultAsync(b => b.Id == buildId, ct)
+            ?? throw new InvalidOperationException("Сборка не найдена.");
+        var isTestServer = await db.Servers.AnyAsync(s => s.Id == testServerId && s.IsTestInstance && s.GameBuildId == buildId, ct);
+        if (!isTestServer)
+            throw new InvalidOperationException("Результат можно записать только для тестового сервера этой сборки.");
+        var stillCurrent = build.DraftRevision == draftRevision;
+        var note = stillCurrent ? details : $"Черновик изменился во время проверки; результат не относится к текущей ревизии. {details}";
+        db.BuildTestRuns.Add(new BuildTestRun
+        {
+            GameBuildId = buildId,
+            TestServerId = testServerId,
+            DraftRevision = draftRevision,
+            Passed = passed && stillCurrent,
+            StartedAt = startedAt,
+            CompletedAt = time.GetUtcNow(),
+            Details = note.Length > 2000 ? note[..2000] : note,
+        });
+        await db.SaveChangesAsync(ct);
+        return passed && stillCurrent;
+    }
+
+    public async Task<List<TestRunSummary>> TestRunsAsync(Guid buildId, CancellationToken ct = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        return await db.BuildTestRuns.AsNoTracking().Where(r => r.GameBuildId == buildId)
+            .OrderByDescending(r => r.CompletedAt).Take(10)
+            .Select(r => new TestRunSummary(r.Id, r.TestServerId, r.DraftRevision, r.Passed, r.StartedAt, r.CompletedAt, r.Details))
+            .ToListAsync(ct);
+    }
 
     public async Task<List<BuildSummary>> ListAsync(CancellationToken ct = default)
     {
@@ -82,6 +129,7 @@ public sealed class BuildService(
         build.LoaderVersion = edited.Loader == LoaderType.Vanilla || string.IsNullOrWhiteSpace(edited.LoaderVersion) ? null : edited.LoaderVersion.Trim();
         build.JavaMajorVersion = edited.JavaMajorVersion;
         build.RecommendedMemoryMb = edited.RecommendedMemoryMb;
+        build.RequirePassedTestBeforePublish = edited.RequirePassedTestBeforePublish;
         build.JvmArguments = edited.JvmArguments.Select(a => a.Trim()).Where(a => a.Length > 0).ToList();
         build.SyncRules = edited.SyncRules
             .Select(r => new SyncRule { Path = BuildPath.Normalize(r.Path) ?? "", Policy = r.Policy })
@@ -89,16 +137,22 @@ public sealed class BuildService(
             .DistinctBy(r => r.Path, StringComparer.OrdinalIgnoreCase)
             .ToList();
         build.UpdatedAt = time.GetUtcNow();
+        build.DraftRevision++;
         await db.SaveChangesAsync(ct);
+        _ = agents.PushBuildAsync(build.Id);
     }
 
     /// <summary>Stores a single file under <paramref name="path"/> (replacing an existing one).</summary>
-    public async Task<AddResult> AddFileAsync(Guid buildId, string path, Stream content, CancellationToken ct = default)
+    public async Task<AddResult> AddFileAsync(
+        Guid buildId, string path, Stream content, CancellationToken ct = default, IProgress<long>? progress = null, Guid? operationId = null)
     {
+        operationId ??= Guid.NewGuid();
+        using var operationScope = logger.BeginScope(new Dictionary<string, object> { ["OperationId"] = operationId.Value });
+        logger.LogInformation("Uploading one build file for {BuildId}", buildId);
         var normalized = BuildPath.Normalize(path);
         if (normalized is null)
             return new AddResult(0, 0, [path]);
-        var (sha1, size) = await store.SaveAsync(content, ct);
+        var (sha1, size) = await store.SaveAsync(content, ct, progress: progress);
         await using var db = await dbFactory.CreateDbContextAsync(ct);
         var added = await UpsertAsync(db, buildId, normalized, sha1, size, ct);
         await TouchAsync(db, buildId, ct);
@@ -112,16 +166,21 @@ public sealed class BuildService(
         return new AddResult(result.Added, result.Updated, result.Skipped);
     }
 
-    public sealed record ImportResult(int Added, int Updated, IReadOnlyList<string> Skipped, IReadOnlyList<string> Notes);
+    public sealed record ImportResult(int Added, int Updated, IReadOnlyList<string> Skipped, IReadOnlyList<string> Notes, Guid OperationId);
 
     /// <summary>
     /// Imports an archive: a Modrinth/Prism <c>.mrpack</c> (versions are taken from it, mods downloaded from Modrinth),
     /// a CurseForge export (versions and overrides), or a plain ZIP of the game folder
     /// (wrapping folders like <c>.minecraft/</c> or <c>overrides/</c> are stripped).
     /// </summary>
-    public async Task<ImportResult> ImportArchiveAsync(Guid buildId, Stream zip, string? folder, IProgress<string>? progress, CancellationToken ct = default)
+    public async Task<ImportResult> ImportArchiveAsync(Guid buildId, Stream zip, string? folder, IProgress<string>? progress,
+        CancellationToken ct = default, Guid? operationId = null)
     {
+        operationId ??= Guid.NewGuid();
+        using var operationScope = logger.BeginScope(new Dictionary<string, object> { ["OperationId"] = operationId.Value });
+        logger.LogInformation("Build archive import started for {BuildId}", buildId);
         await using var archive = new ZipArchive(zip, ZipArchiveMode.Read);
+        logger.LogInformation("Build archive opened for {BuildId}: {EntryCount} entries", buildId, archive.Entries.Count);
         if (archive.Entries.Count > MaxImportFiles)
             throw new InvalidDataException($"Archive contains more than {MaxImportFiles} entries.");
 
@@ -167,6 +226,7 @@ public sealed class BuildService(
         var staged = mrpackImport is null
             ? new List<StagedFile>()
             : await DownloadMrpackFilesAsync(mrpackImport, progress, skipped, ct);
+        logger.LogInformation("Staged external pack files for {BuildId}: {FileCount}", buildId, staged.Count);
 
         var i = 0;
         foreach (var (entry, raw, side) in files)
@@ -202,7 +262,9 @@ public sealed class BuildService(
         }
         await TouchAsync(db, buildId, ct);
         await transaction.CommitAsync(ct);
-        return new ImportResult(added, updated, skipped, notes);
+        logger.LogInformation("Build archive import committed for {BuildId}: added={Added}, updated={Updated}, skipped={Skipped}",
+            buildId, added, updated, skipped.Count);
+        return new ImportResult(added, updated, skipped, notes, operationId.Value);
     }
 
     private static void EnsureImportBudget(
@@ -345,38 +407,105 @@ public sealed class BuildService(
 
     /// <summary>Freezes the current state for launchers and bumps the revision.</summary>
     public async Task<int> PublishAsync(Guid buildId, CancellationToken ct = default)
+        => await PublishAsync(buildId, null, ct);
+
+    public async Task<int> PublishAsync(Guid buildId, string? publishedBy, CancellationToken ct = default)
     {
         await using var db = await dbFactory.CreateDbContextAsync(ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
         var build = await db.Builds.Include(b => b.Files).FirstAsync(b => b.Id == buildId, ct);
+        if (build.RequirePassedTestBeforePublish)
+        {
+            var verified = await db.BuildTestRuns.AnyAsync(run => run.GameBuildId == buildId
+                && run.DraftRevision == build.DraftRevision && run.Passed
+                && db.Servers.Any(server => server.Id == run.TestServerId && server.IsTestInstance && server.IsEnabled
+                    && server.AgentId != null && server.GameBuildId == buildId), ct);
+            if (!verified)
+                throw new InvalidOperationException($"Нельзя опубликовать ревизию: сначала успешно проверьте текущий черновик r{build.DraftRevision} на изолированном тестовом сервере.");
+        }
         build.Revision++;
-        var manifest = new BuildManifestDto(
-            build.Id, build.Name, build.Revision, build.MinecraftVersion, build.Loader, build.LoaderVersion,
-            build.JavaMajorVersion, build.RecommendedMemoryMb, build.JvmArguments,
-            build.Files.Where(f => f.Side != FileSide.Server).OrderBy(f => f.Path)
-                .Select(f => new BuildFileDto(f.Path, f.Sha1, f.Size, "", f.Mode, f.DisplayName)).ToList(),
-            build.SyncRules.Select(r => new SyncRuleDto(r.Path, r.Policy)).ToList(),
-            []);
+        var manifest = ClientManifestOf(build);
         build.PublishedManifestJson = JsonSerializer.Serialize(manifest, LumoraJson.Options);
         build.PublishedServerManifestJson = JsonSerializer.Serialize(ServerManifestOf(build), LumoraJson.Options);
         build.IsPublished = true;
         build.PublishedAt = time.GetUtcNow();
         build.UpdatedAt = build.PublishedAt.Value;
+        db.BuildRevisions.Add(new PublishedBuildRevision
+        {
+            GameBuildId = build.Id,
+            Revision = build.Revision,
+            ClientManifestJson = build.PublishedManifestJson,
+            ServerManifestJson = build.PublishedServerManifestJson,
+            PublishedAt = build.PublishedAt.Value,
+            PublishedBy = CleanActor(publishedBy),
+        });
         await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
         _ = agents.PushBuildAsync(build.Id);
         return build.Revision;
     }
+
+    /// <summary>Restores a prior published snapshot as a new, higher revision, so existing clients resync.</summary>
+    public async Task<int> RollbackAsync(Guid buildId, int targetRevision, string? publishedBy, CancellationToken ct = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable, ct);
+        var build = await db.Builds.FirstOrDefaultAsync(b => b.Id == buildId, ct)
+            ?? throw new InvalidOperationException("Сборка не найдена.");
+        if (!build.IsPublished)
+            throw new InvalidOperationException("Сначала опубликуйте сборку, прежде чем откатывать ревизию.");
+        if (targetRevision >= build.Revision)
+            throw new InvalidOperationException("Для отката выберите более раннюю опубликованную ревизию.");
+        var target = await db.BuildRevisions.AsNoTracking()
+            .FirstOrDefaultAsync(r => r.GameBuildId == buildId && r.Revision == targetRevision, ct)
+            ?? throw new InvalidOperationException($"История ревизии r{targetRevision} не найдена.");
+
+        build.Revision++;
+        var clientManifest = JsonSerializer.Deserialize<BuildManifestDto>(target.ClientManifestJson, LumoraJson.Options)
+            ?? throw new InvalidOperationException("Манифест клиентской сборки повреждён.");
+        var serverManifest = JsonSerializer.Deserialize<ServerManifestDto>(target.ServerManifestJson, LumoraJson.Options)
+            ?? throw new InvalidOperationException("Манифест серверной сборки повреждён.");
+        build.PublishedManifestJson = JsonSerializer.Serialize(clientManifest with { Revision = build.Revision }, LumoraJson.Options);
+        build.PublishedServerManifestJson = JsonSerializer.Serialize(serverManifest with { Revision = build.Revision }, LumoraJson.Options);
+        build.PublishedAt = time.GetUtcNow();
+        build.UpdatedAt = build.PublishedAt.Value.AddMilliseconds(1); // Current editor files remain a separate, unpublished draft.
+        db.BuildRevisions.Add(new PublishedBuildRevision
+        {
+            GameBuildId = build.Id,
+            Revision = build.Revision,
+            ClientManifestJson = build.PublishedManifestJson,
+            ServerManifestJson = build.PublishedServerManifestJson,
+            PublishedAt = build.PublishedAt.Value,
+            PublishedBy = CleanActor(publishedBy),
+            IsRollback = true,
+            RolledBackFromRevision = targetRevision,
+        });
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        _ = agents.PushBuildAsync(build.Id);
+        return build.Revision;
+    }
+
+    private static string? CleanActor(string? actor) => string.IsNullOrWhiteSpace(actor) ? null : actor.Trim()[..Math.Min(actor.Trim().Length, 256)];
 
     /// <summary>
     /// What a game server needs from the build: files for both sides and server-only files (optional mods that are
     /// off by default stay out). URLs, server id and authlib-injector are filled in per request.
     /// </summary>
-    public static ServerManifestDto ServerManifestOf(GameBuild build) => new(
-        Guid.Empty, build.Id, build.Name, build.Revision, build.MinecraftVersion, build.Loader, build.LoaderVersion,
+    public static ServerManifestDto ServerManifestOf(GameBuild build, int? revision = null) => new(
+        Guid.Empty, build.Id, build.Name, revision ?? build.Revision, build.MinecraftVersion, build.Loader, build.LoaderVersion,
         build.JavaMajorVersion, build.JvmArguments,
         build.Files.Where(f => f.Side != FileSide.Client && f.Mode != FileInstallMode.OptionalOff).OrderBy(f => f.Path)
             .Select(f => new BuildFileDto(f.Path, f.Sha1, f.Size, "", FileInstallMode.Required, f.DisplayName)).ToList(),
         build.SyncRules.Select(r => new SyncRuleDto(r.Path, r.Policy)).ToList(),
         null, "");
+
+    public static BuildManifestDto ClientManifestOf(GameBuild build, int? revision = null) => new(
+        build.Id, build.Name, revision ?? build.Revision, build.MinecraftVersion, build.Loader, build.LoaderVersion,
+        build.JavaMajorVersion, build.RecommendedMemoryMb, build.JvmArguments,
+        build.Files.Where(f => f.Side != FileSide.Server).OrderBy(f => f.Path)
+            .Select(f => new BuildFileDto(f.Path, f.Sha1, f.Size, "", f.Mode, f.DisplayName)).ToList(),
+        build.SyncRules.Select(r => new SyncRuleDto(r.Path, r.Policy)).ToList(), []);
 
     /// <summary>Hides the build (and its servers) from launchers.</summary>
     public async Task UnpublishAsync(Guid buildId, CancellationToken ct = default)
@@ -391,6 +520,7 @@ public sealed class BuildService(
         var build = await db.Builds.Include(b => b.Servers).FirstOrDefaultAsync(b => b.Id == buildId, ct);
         if (build is null)
             return;
+        await db.BuildTestRuns.Where(r => r.GameBuildId == buildId).ExecuteDeleteAsync(ct);
         foreach (var server in build.Servers)
             server.GameBuildId = null;
         db.Builds.Remove(build);
@@ -422,6 +552,9 @@ public sealed class BuildService(
     {
         await db.SaveChangesAsync(ct);
         var now = time.GetUtcNow();
-        await db.Builds.Where(b => b.Id == buildId).ExecuteUpdateAsync(s => s.SetProperty(b => b.UpdatedAt, now), ct);
+        await db.Builds.Where(b => b.Id == buildId).ExecuteUpdateAsync(s => s
+            .SetProperty(b => b.UpdatedAt, now)
+            .SetProperty(b => b.DraftRevision, b => b.DraftRevision + 1), ct);
+        _ = agents.PushBuildAsync(buildId);
     }
 }

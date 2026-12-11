@@ -1,0 +1,148 @@
+@page "/admin/mcp"
+@rendermode InteractiveServer
+@using Lumora.Auth.Web.Mcp
+@inject McpAccessKeyService KeysService
+@inject AdminAudit Audit
+@inject AuthenticationStateProvider Authentication
+@inject Microsoft.Extensions.Options.IOptions<LumoraOptions> Options
+
+<PageTitle>MCP-доступ — Lumora</PageTitle>
+<AdminNav Title="MCP-доступ" Subtitle="Отдельные ключи для удалённого чтения, диагностики и запуска проверок тестовых серверов." />
+
+@if (message is not null)
+{
+    <div class="alert @(isError ? "alert-danger" : "alert-info")">@message</div>
+}
+@if (secret is not null)
+{
+    <div class="alert alert-warning">
+        <strong>Скопируйте ключ сейчас.</strong> Он больше не будет показан. Храните его в секретах MCP-клиента и не вставляйте в ссылки или логи.
+        <div class="mt-2"><code class="user-select-all">@secret</code></div>
+        <div class="small mt-2">Действует до @secretExpiresAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm").</div>
+    </div>
+}
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="h5">Создать ключ</h2>
+        <p class="text-body-secondary">Срок действия — 90 дней. Ключ открывает только инструменты <code>list_servers</code>, <code>diagnose_server</code>, <code>get_diagnostics</code> и <code>run_test_server_startup</code>.</p>
+        <div class="row g-2 align-items-end">
+            <div class="col-md-6">
+                <label for="mcp-name" class="form-label">Название клиента</label>
+                <input id="mcp-name" class="form-control" maxlength="64" @bind="name" placeholder="Например, codex-home" />
+            </div>
+            <div class="col-auto"><button class="btn btn-primary" @onclick="CreateAsync" disabled="@busy">Создать ключ</button></div>
+        </div>
+        <div class="form-text mt-2">Ключ можно отозвать в любой момент. Удаление или утечка ключа не открывает доступ к сайту, агенту или файлам.</div>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-body">
+        <h2 class="h5">Подключить Codex</h2>
+        <ol class="mb-2">
+            <li>Создайте ключ выше с названием, например <code>codex-home</code>, и скопируйте его сразу.</li>
+            <li>В Codex Desktop откройте <b>Settings → MCP servers → Add server</b>, выберите <b>Streamable HTTP</b>, задайте адрес и Bearer-ключ.</li>
+            <li>Адрес этого сайта: <code>@(Options.Value.PublicUrl.TrimEnd('/') + "/mcp")</code>. Сохраните и перезапустите Codex.</li>
+        </ol>
+        <div class="form-text">Ключ вставляйте только в секретное поле MCP-клиента, не в чат или проект. После подключения проверьте <code>list_servers</code> и <code>get_diagnostics</code>; запускать можно только изолированную тестовую копию сервера.</div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-body">
+        <h2 class="h5">Выданные ключи</h2>
+        @if (keys.Count == 0)
+        {
+            <p class="text-body-secondary mb-0">Ключей пока нет.</p>
+        }
+        else
+        {
+            <div class="table-responsive">
+                <table class="table align-middle mb-0">
+                    <thead><tr><th>Клиент</th><th>Создан</th><th>Истекает</th><th>Последнее использование</th><th>Состояние</th><th></th></tr></thead>
+                    <tbody>
+                        @foreach (var key in keys)
+                        {
+                            var expired = key.ExpiresAt <= DateTimeOffset.UtcNow;
+                            <tr>
+                                <td><strong>@key.Name</strong><div class="small text-body-secondary">@key.CreatedBy</div></td>
+                                <td>@key.CreatedAt.ToLocalTime().ToString("dd.MM.yyyy")</td>
+                                <td>@key.ExpiresAt.ToLocalTime().ToString("dd.MM.yyyy HH:mm")</td>
+                                <td>@(key.LastUsedAt?.ToLocalTime().ToString("dd.MM.yyyy HH:mm") ?? "ещё не использовался")</td>
+                                <td>@(key.RevokedAt is not null ? "Отозван" : expired ? "Истёк" : "Активен")</td>
+                                <td class="text-end">
+                                    @if (key.RevokedAt is null && !expired)
+                                    {
+                                        <button class="btn btn-sm btn-outline-danger" @onclick="() => RevokeAsync(key)" disabled="@busy">Отозвать</button>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </div>
+</div>
+
+@code {
+    private List<McpAccessKeyService.KeySummary> keys = [];
+    private string name = "";
+    private string? secret;
+    private DateTimeOffset secretExpiresAt;
+    private string? message;
+    private bool isError;
+    private bool busy;
+
+    protected override async Task OnInitializedAsync() => await LoadAsync();
+
+    private async Task LoadAsync() => keys = await KeysService.ListAsync();
+
+    private async Task CreateAsync()
+    {
+        if (busy) return;
+        busy = true;
+        secret = null;
+        try
+        {
+            var user = (await Authentication.GetAuthenticationStateAsync()).User;
+            var result = await KeysService.CreateAsync(name, user.Identity?.Name ?? "admin");
+            secret = result.Secret;
+            secretExpiresAt = result.Key.ExpiresAt;
+            message = $"Ключ «{result.Key.Name}» создан. Секрет отображается только один раз.";
+            isError = false;
+            await Audit.LogAsync("mcp-key.create", $"Клиент «{result.Key.Name}», срок до {result.Key.ExpiresAt:O}");
+            name = "";
+            await LoadAsync();
+        }
+        catch (Exception e)
+        {
+            message = e.Message;
+            isError = true;
+        }
+        finally { busy = false; }
+    }
+
+    private async Task RevokeAsync(McpAccessKeyService.KeySummary key)
+    {
+        if (busy) return;
+        busy = true;
+        try
+        {
+            if (await KeysService.RevokeAsync(key.Id))
+            {
+                message = $"Ключ «{key.Name}» отозван.";
+                isError = false;
+                await Audit.LogAsync("mcp-key.revoke", $"Клиент «{key.Name}»");
+            }
+            await LoadAsync();
+        }
+        catch (Exception e)
+        {
+            message = e.Message;
+            isError = true;
+        }
+        finally { busy = false; }
+    }
+}

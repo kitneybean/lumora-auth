@@ -1,4 +1,5 @@
-﻿<!DOCTYPE html>
+@inject Lumora.Auth.Web.Settings.SiteSettingsService Settings
+<!DOCTYPE html>
 <html lang="ru" data-bs-theme="dark">
 
 <head>
@@ -19,7 +20,17 @@
     <HeadOutlet />
 </head>
 
-<body>
+<body class="@(Settings.Current.WinterAccentEnabled ? "lm-seasonal" : "")">
+    @if (Settings.Current.WinterAccentEnabled)
+    {
+        <div class="lm-winter-atmosphere" aria-hidden="true">
+            <div class="lm-winter-snow lm-winter-snow-back"></div>
+            <div class="lm-winter-snow lm-winter-snow-front"></div>
+        </div>
+        <div class="lm-winter-garland-wrap" aria-hidden="true">
+            <img class="lm-winter-garland" src="@Assets["images/winter/garland.png"]" alt="" draggable="false" />
+        </div>
+    }
     <Routes />
     <ReconnectModal />
     <script src="@Assets["_framework/blazor.web.js"]"></script>

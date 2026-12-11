@@ -5,13 +5,16 @@ using System.Text;
 using Lumora.Auth.Core.Entities;
 using Lumora.Auth.Data;
 using Lumora.Auth.Tests.Infrastructure;
+using Lumora.Auth.Web;
 using Lumora.Auth.Web.Agents;
 using Lumora.Auth.Web.Builds;
 using Lumora.Contracts;
 using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace Lumora.Auth.Tests;
 
@@ -96,6 +99,60 @@ public class AgentTests(LumoraAppFactory app)
     }
 
     [Fact]
+    public async Task Revoking_agent_keeps_its_servers_assigned_for_recovery()
+    {
+        var (agentId, _) = await RegisterAsync("Node with servers");
+        var serverId = await CreateManagedServerAsync("Persistent Realm", agentId, 25604);
+
+        await Agents.RevokeAsync(agentId, "admin");
+
+        var agent = Assert.Single(await Agents.ListAsync(), a => a.Id == agentId);
+        Assert.True(agent.IsRevoked);
+        Assert.Contains(agent.Servers, server => server.Id == serverId);
+
+        await app.WithDbAsync(async db =>
+        {
+            var server = await db.Servers.SingleAsync(s => s.Id == serverId);
+            Assert.Equal(agentId, server.AgentId);
+            Assert.True(server.IsEnabled);
+        });
+    }
+
+    [Fact]
+    public async Task Test_copy_is_assigned_to_online_dedicated_agent_on_same_host()
+    {
+        var (productionId, _) = await RegisterAsync("Production host");
+        var (testAgentId, testKey) = await RegisterAsync("Isolated test host");
+        var buildId = await WithBuilds(async builds =>
+        {
+            var id = await builds.CreateAsync("Test pack", "1.21.1", LoaderType.NeoForge, "21.1.77");
+            await builds.PublishAsync(id);
+            return id;
+        });
+        var sourceId = await CreateManagedServerAsync("Production realm", productionId, 25610, buildId);
+
+        Assert.Contains("production-серверами", await Agents.SetTestAgentAsync(productionId, true, "admin"));
+        Assert.Null(await Agents.SetTestAgentAsync(testAgentId, true, "admin"));
+        await using var hub = Connect(testKey);
+        hub.On<ManagedServerConfigDto, AgentResult>(AgentMethods.ApplyConfig, _ => AgentResult.Success);
+        await hub.StartAsync();
+        await hub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, Machine);
+
+        var (test, error) = await app.Services.GetRequiredService<ServerService>().CreateTestInstanceAsync(sourceId);
+
+        Assert.Null(error);
+        Assert.NotNull(test);
+        Assert.Equal(testAgentId, test.AgentId);
+        Assert.NotEqual(productionId, test.AgentId);
+        Assert.True(test.IsTestInstance);
+        await app.WithDbAsync(async db =>
+        {
+            Assert.Equal(productionId, (await db.Servers.SingleAsync(s => s.Id == sourceId)).AgentId);
+            Assert.Equal(testAgentId, (await db.Servers.SingleAsync(s => s.Id == test!.Id)).AgentId);
+        });
+    }
+
+    [Fact]
     public async Task Server_manifest_contains_server_files_and_files_are_limited_to_own_builds()
     {
         var (agentId, key) = await RegisterAsync("Node C");
@@ -155,6 +212,54 @@ public class AgentTests(LumoraAppFactory app)
         Assert.DoesNotContain("\r", script);
     }
 
+    [Fact]
+    public async Task Panel_update_targets_the_current_platform_release_for_linux_and_windows()
+    {
+        var linuxRelease = new AgentReleaseInfo(new Version(0, 3, 0), "v0.3.0", "test release",
+            "https://example.invalid/releases/v0.3.0", false,
+            new HashSet<string>(StringComparer.Ordinal)
+            {
+                "lumora-agent-linux-x64.tar.gz", "lumora-agent-linux-x64.tar.gz.attestation.jsonl",
+                "lumora-agent-win-x64.zip", "lumora-agent-win-x64.zip.attestation.jsonl",
+            });
+        var repository = app.Services.GetRequiredService<IOptions<LumoraOptions>>().Value.AgentRepository;
+        app.Services.GetRequiredService<IMemoryCache>().Set(
+            "agent-latest-release:" + repository.ToLowerInvariant(), linuxRelease, TimeSpan.FromMinutes(5));
+
+        var (linuxId, linuxKey) = await RegisterAsync("Linux updater test");
+        var requestedVersion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var linuxHub = Connect(linuxKey);
+        linuxHub.On<string, AgentResult>(AgentMethods.UpdateAgent, tag =>
+        {
+            requestedVersion.TrySetResult(tag);
+            return AgentResult.Success;
+        });
+        await linuxHub.StartAsync();
+        await linuxHub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, Machine);
+
+        var linuxResult = await Agents.UpdateAgentAsync(linuxId, linuxRelease.Tag, "admin");
+        Assert.True(linuxResult.Ok, linuxResult.Error);
+        Assert.Equal(linuxRelease.Tag, await requestedVersion.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
+        var windowsMachine = Machine with { Os = "Windows", Architecture = "x64" };
+        var (windowsId, windowsKey) = await RegisterAsync("Windows updater test", windowsMachine);
+        var windowsRequest = new TaskCompletionSource<AgentUpdateRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var windowsHub = Connect(windowsKey);
+        windowsHub.On<AgentUpdateRequest, AgentResult>(AgentMethods.UpdateWindowsAgent, request =>
+        {
+            windowsRequest.TrySetResult(request);
+            return AgentResult.Success;
+        });
+        await windowsHub.StartAsync();
+        await windowsHub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, windowsMachine);
+
+        var windowsResult = await Agents.UpdateAgentAsync(windowsId, linuxRelease.Tag, "admin");
+        Assert.True(windowsResult.Ok, windowsResult.Error);
+        var updateRequest = await windowsRequest.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(linuxRelease.Tag, updateRequest.Version);
+        Assert.Equal(repository, updateRequest.Repository);
+    }
+
     [Theory]
     [InlineData("4:00, 16:30", new[] { "04:00", "16:30" }, false)]
     [InlineData("25:00", new string[0], true)]
@@ -177,10 +282,10 @@ public class AgentTests(LumoraAppFactory app)
 
     // ------------------------------------------------------------------
 
-    private async Task<(Guid AgentId, string Key)> RegisterAsync(string name)
+    private async Task<(Guid AgentId, string Key)> RegisterAsync(string name, AgentMachineDto? machine = null)
     {
         var (token, _) = await Agents.CreateJoinTokenAsync(name, "admin");
-        var r = await Agents.RegisterAsync(new AgentRegisterRequest(token, null, Machine), null);
+        var r = await Agents.RegisterAsync(new AgentRegisterRequest(token, null, machine ?? Machine), null);
         return (r!.AgentId, r.Key);
     }
 

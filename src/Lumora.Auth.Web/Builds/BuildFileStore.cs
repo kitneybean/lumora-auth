@@ -13,7 +13,8 @@ public sealed class BuildFileStore(LumoraPaths paths)
     public bool Exists(string sha1) => IsSha1(sha1) && File.Exists(PathOf(sha1));
 
     /// <summary>Copies the stream into the store and returns its SHA-1 and size.</summary>
-    public async Task<(string Sha1, long Size)> SaveAsync(Stream source, CancellationToken ct = default, long maxBytes = long.MaxValue)
+    public async Task<(string Sha1, long Size)> SaveAsync(
+        Stream source, CancellationToken ct = default, long maxBytes = long.MaxValue, IProgress<long>? progress = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegative(maxBytes);
         Directory.CreateDirectory(paths.Temp);
@@ -35,6 +36,7 @@ public sealed class BuildFileStore(LumoraPaths paths)
                     hash.AppendData(buffer, 0, read);
                     await target.WriteAsync(buffer.AsMemory(0, read), ct);
                     size += read;
+                    progress?.Report(size);
                 }
                 sha1 = Convert.ToHexStringLower(hash.GetHashAndReset());
             }

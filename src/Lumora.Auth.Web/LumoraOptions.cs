@@ -26,6 +26,9 @@ public sealed class LumoraOptions
     /// <summary>Running behind a reverse proxy: trust X-Forwarded-For/Proto/Host.</summary>
     public bool BehindProxy { get; set; }
 
+    /// <summary>Exact proxy IPs allowed to supply X-Forwarded-* headers.</summary>
+    public List<string> TrustedProxies { get; set; } = [];
+
     /// <summary>Skip migrations/seeding on startup (tests, design-time tools).</summary>
     public bool SkipDatabaseInit { get; set; }
 
@@ -37,6 +40,9 @@ public sealed class LumoraOptions
 
     /// <summary>GitHub repository ("owner/name") with Lumora Agent releases, used by the agent install script.</summary>
     public string AgentRepository { get; set; } = "kitneybean/lumora-gameserver";
+
+    /// <summary>Fixed repository hosting the candidate image and deployment workflow.</summary>
+    public string DeploymentRepository { get; set; } = "kitneybean/lumora-auth";
 
     public SecurityOptions Security { get; set; } = new();
 }

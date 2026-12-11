@@ -43,8 +43,8 @@
             </div>
             <div class="mb-4">
                 <label for="Input.NewEmail" class="form-label">Новый e-mail</label>
-                <InputText @bind-Value="Input.NewEmail" id="Input.NewEmail" class="form-control" autocomplete="email" aria-required="true" placeholder="name@example.com" />
-                <ValidationMessage For="() => Input.NewEmail" class="text-danger" />
+                <InputText @bind-Value="Input.NewEmail" id="Input.NewEmail" class="form-control" autocomplete="email" aria-required="true" aria-describedby="change-email-error" placeholder="name@example.com" />
+                <FieldValidationMessage For="() => Input.NewEmail" Id="change-email-error" />
             </div>
             <button type="submit" class="btn btn-primary">Сменить e-mail</button>
         </EditForm>
@@ -133,8 +133,8 @@
 
     private sealed class InputModel
     {
-        [Required]
-        [EmailAddress]
+        [Required(ErrorMessage = "Укажите новый e-mail.")]
+        [EmailAddress(ErrorMessage = "Проверьте формат e-mail.")]
         [Display(Name = "Новый e-mail")]
         public string? NewEmail { get; set; }
     }

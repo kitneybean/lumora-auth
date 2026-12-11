@@ -1,0 +1,97 @@
+using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
+using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Options;
+
+namespace Lumora.Auth.Web.Agents;
+
+public sealed class AgentReleaseService(
+    IHttpClientFactory clients,
+    IOptions<LumoraOptions> options,
+    IMemoryCache cache,
+    ILogger<AgentReleaseService> logger)
+{
+    private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(10);
+    private static readonly Regex RepositoryPattern = new("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", RegexOptions.Compiled);
+    private static readonly Regex TagPattern = new("^v?(\\d+)\\.(\\d+)\\.(\\d+)$", RegexOptions.Compiled);
+
+    public async Task<AgentReleaseInfo?> LatestAsync(CancellationToken ct = default)
+    {
+        var repository = options.Value.AgentRepository.Trim();
+        if (!RepositoryPattern.IsMatch(repository))
+            return null;
+        var cacheKey = "agent-latest-release:" + repository.ToLowerInvariant();
+        if (cache.TryGetValue(cacheKey, out AgentReleaseInfo? cached))
+            return cached;
+
+        try
+        {
+            var client = clients.CreateClient(nameof(AgentReleaseService));
+            using var response = await client.GetAsync($"https://api.github.com/repos/{repository}/releases/latest", ct);
+            if (!response.IsSuccessStatusCode)
+                return null;
+            var release = await response.Content.ReadFromJsonAsync<GitHubRelease>(cancellationToken: ct);
+            if (release is null || !TryVersion(release.TagName, out var version))
+                return null;
+            var result = new AgentReleaseInfo(version, release.TagName, release.Name, ReleaseUrl(repository, release.TagName), release.Prerelease,
+                release.Assets.Select(asset => asset.Name).Where(name => !string.IsNullOrWhiteSpace(name)).ToHashSet(StringComparer.Ordinal));
+            cache.Set(cacheKey, result, CacheDuration);
+            return result;
+        }
+        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+        {
+            logger.LogInformation(e, "Could not check the latest Lumora Agent release");
+            return null;
+        }
+    }
+
+    public static bool IsNewer(string? installed, AgentReleaseInfo latest) =>
+        TryVersion(installed, out var current) && latest.Version > current;
+
+    public static string? CompatibleAsset(string? os, AgentReleaseInfo latest)
+    {
+        if (string.IsNullOrWhiteSpace(os))
+            return null;
+        var platform = os.Contains("windows", StringComparison.OrdinalIgnoreCase) ? "win"
+            : os.Contains("linux", StringComparison.OrdinalIgnoreCase) ? "linux"
+            : null;
+        var architecture = os.Contains("arm64", StringComparison.OrdinalIgnoreCase) ? "arm64"
+            : os.Contains("x64", StringComparison.OrdinalIgnoreCase) || os.Contains("x86_64", StringComparison.OrdinalIgnoreCase) ? "x64"
+            : null;
+        if (platform is null || architecture is null || platform == "win" && architecture != "x64")
+            return null;
+        var asset = $"lumora-agent-{platform}-{architecture}.{(platform == "win" ? "zip" : "tar.gz")}";
+        return latest.Assets.Contains(asset) && latest.Assets.Contains(asset + ".attestation.jsonl") ? asset : null;
+    }
+
+    private static bool TryVersion(string? tag, out Version version)
+    {
+        version = new Version(0, 0, 0);
+        var match = TagPattern.Match(tag ?? "");
+        if (!match.Success
+            || !int.TryParse(match.Groups[1].Value, out var major)
+            || !int.TryParse(match.Groups[2].Value, out var minor)
+            || !int.TryParse(match.Groups[3].Value, out var patch))
+            return false;
+        version = new Version(major, minor, patch);
+        return true;
+    }
+
+    private static string ReleaseUrl(string repository, string tag) =>
+        $"https://github.com/{repository}/releases/tag/{Uri.EscapeDataString(tag)}";
+
+    private sealed class GitHubRelease
+    {
+        [JsonPropertyName("tag_name")] public string TagName { get; init; } = "";
+        [JsonPropertyName("name")] public string? Name { get; init; }
+        [JsonPropertyName("prerelease")] public bool Prerelease { get; init; }
+        [JsonPropertyName("assets")] public List<GitHubReleaseAsset> Assets { get; init; } = [];
+    }
+
+    private sealed class GitHubReleaseAsset
+    {
+        [JsonPropertyName("name")] public string Name { get; init; } = "";
+    }
+}
+
+public sealed record AgentReleaseInfo(Version Version, string Tag, string? Name, string Url, bool Prerelease, IReadOnlySet<string> Assets);

@@ -4,6 +4,14 @@
         const target = e.target;
         if (!(target instanceof Element)) return;
 
+        if (target.closest("[data-skip-link]")) {
+            e.preventDefault();
+            const main = document.getElementById("main-content");
+            main?.focus({ preventScroll: true });
+            main?.scrollIntoView({ block: "start" });
+            return;
+        }
+
         // Mobile menu: the burger opens it, picking an item closes it.
         if (target.closest("[data-nav-toggle]")) {
             document.getElementById("lm-topnav")?.classList.toggle("open");
@@ -48,8 +56,17 @@
         }
     }
 
+    function focusInvalidField() {
+        const invalid = document.querySelector('[aria-invalid="true"]');
+        if (!(invalid instanceof HTMLElement)) return;
+        const active = document.activeElement;
+        if (active !== document.body && active?.tagName !== "H1") return;
+        invalid.focus({ preventScroll: true });
+    }
+
     // The download links arrive with streaming rendering, so wait for them.
     function init() {
+        focusInvalidField();
         pickDownload();
         const section = document.getElementById("download");
         if (section && !section.dataset.watched) {

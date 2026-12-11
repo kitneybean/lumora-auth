@@ -2,7 +2,9 @@
 #   cd deploy && cp .env.example .env && nano .env
 #   docker compose up -d --build
 # Needs: a domain pointing at this server (A/AAAA record) and open ports 80 and 443.
-name: lumora
+# Keep the production project identity aligned with the existing deployment at
+# /opt/lumora-auth. Changing this creates new empty PostgreSQL and /data volumes.
+name: lumora-auth
 
 services:
   db:
@@ -21,6 +23,7 @@ services:
       retries: 10
 
   web:
+    image: ${LUMORA_IMAGE:-lumora-auth:local}
     build:
       context: ..
       dockerfile: src/Lumora.Auth.Web/Dockerfile
@@ -33,6 +36,7 @@ services:
       ConnectionStrings__Lumora: Host=db;Port=5432;Database=lumora;Username=lumora;Password=${POSTGRES_PASSWORD};GSS Encryption Mode=Disable
       Lumora__PublicUrl: https://${LUMORA_DOMAIN:?set LUMORA_DOMAIN in .env}
       Lumora__BehindProxy: "true"
+      Lumora__TrustedProxies__0: ${LUMORA_TRUSTED_PROXY:?set LUMORA_TRUSTED_PROXY to the proxy IP in .env}
       Lumora__DataPath: /data
       Lumora__Admin__Email: ${LUMORA_ADMIN_EMAIL:-}
       Lumora__Admin__Password: ${LUMORA_ADMIN_PASSWORD:-}
@@ -56,8 +60,48 @@ services:
       - caddy-data:/data
       - caddy-config:/config
 
+  # Candidate application builds use an independent database and /data volume.
+  # It is reachable only from this host until an operator validates /healthz.
+  db-staging:
+    image: postgres:17-alpine
+    profiles: [staging]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: lumora_staging
+      POSTGRES_USER: lumora_staging
+      POSTGRES_PASSWORD: ${STAGING_POSTGRES_PASSWORD:-local-staging-only}
+    volumes:
+      - staging-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lumora_staging -d lumora_staging"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  web-staging:
+    image: ${LUMORA_STAGING_IMAGE:-ghcr.io/kitneybean/lumora-auth:unset}
+    profiles: [staging]
+    restart: unless-stopped
+    depends_on:
+      db-staging:
+        condition: service_healthy
+    environment:
+      ASPNETCORE_ENVIRONMENT: Staging
+      ConnectionStrings__Lumora: Host=db-staging;Port=5432;Database=lumora_staging;Username=lumora_staging;Password=${STAGING_POSTGRES_PASSWORD:-local-staging-only};GSS Encryption Mode=Disable
+      Lumora__PublicUrl: http://localhost:8081
+      Lumora__BehindProxy: "false"
+      Lumora__DataPath: /data
+      Lumora__Admin__Email: ${STAGING_ADMIN_EMAIL:-}
+      Lumora__Admin__Password: ${STAGING_ADMIN_PASSWORD:-}
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - lumora-staging-data:/data
+
 volumes:
   db-data:
   lumora-data:
   caddy-data:
   caddy-config:
+  staging-db-data:
+  lumora-staging-data:

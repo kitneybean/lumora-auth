@@ -1,11 +1,14 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Lumora.Auth.Core.Entities;
+using Lumora.Auth.Core.Servers;
 using Lumora.Auth.Data;
 using Lumora.Auth.Web.Builds;
 using Lumora.Auth.Web.Yggdrasil;
 using Lumora.Contracts;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
 
 namespace Lumora.Auth.Web.Launcher;
@@ -35,18 +38,20 @@ public static class LauncherEndpoints
 
     private static string PublicUrl(IOptions<LumoraOptions> o) => o.Value.PublicUrl.TrimEnd('/');
 
-    private static async Task<IResult> Servers(LumoraDbContext db, IOptions<LumoraOptions> options, CancellationToken ct)
+    private static async Task<IResult> Servers(HttpContext http, LumoraDbContext db, IOptions<LumoraOptions> options, TokenService tokens, CancellationToken ct)
     {
         var url = PublicUrl(options);
-        var servers = await db.Servers.AsNoTracking()
-            .Where(s => s.IsEnabled && s.GameBuild != null && s.GameBuild.IsPublished && s.GameBuild.PublishedManifestJson != null)
+        var access = await CurrentAccessAsync(http, tokens, ct);
+        var candidates = await db.Servers.AsNoTracking()
+            .Where(GameServerVisibility.LauncherEligible)
             .OrderBy(s => s.SortOrder).ThenBy(s => s.Name)
             .Select(s => new
             {
-                s.Id, s.Name, s.Description, s.Address, s.Port, s.IconBase64, s.AddToServerList, s.AutoConnect,
-                Build = new { s.GameBuild!.Id, s.GameBuild.Name, s.GameBuild.Revision, s.GameBuild.MinecraftVersion, s.GameBuild.Loader, s.GameBuild.LoaderVersion },
+                s.Id, s.Name, s.Description, s.Address, s.Port, s.IconBase64, s.AddToServerList, s.AutoConnect, s.IsTestInstance, s.TestWhitelistJson,
+                Build = new { s.GameBuild!.Id, s.GameBuild.Name, Revision = s.IsTestInstance ? s.GameBuild.DraftRevision : s.GameBuild.Revision, s.GameBuild.MinecraftVersion, s.GameBuild.Loader, s.GameBuild.LoaderVersion },
             })
             .ToListAsync(ct);
+        var servers = candidates.Where(s => !s.IsTestInstance || IsAllowed(s.TestWhitelistJson, access?.ProfileId)).ToList();
 
         return Results.Json(servers.Select(s => new LauncherServerDto(
             s.Id, s.Name, s.Description, s.Address, s.Port,
@@ -56,33 +61,92 @@ public static class LauncherEndpoints
             LumoraJson.Options);
     }
 
-    private static async Task<IResult> Manifest(Guid id, LumoraDbContext db, IOptions<LumoraOptions> options, CancellationToken ct)
+    private static async Task<IResult> Manifest(Guid id, HttpContext http, LumoraDbContext db, IOptions<LumoraOptions> options, TokenService tokens, CancellationToken ct)
     {
-        var build = await db.Builds.AsNoTracking()
-            .Where(b => b.Id == id && b.IsPublished)
-            .Select(b => new { b.PublishedManifestJson })
-            .FirstOrDefaultAsync(ct);
-        if (build?.PublishedManifestJson is null)
+        var build = await db.Builds.AsNoTracking().Include(b => b.Files).FirstOrDefaultAsync(b => b.Id == id, ct);
+        if (build is null)
             return Results.NotFound();
 
-        var manifest = JsonSerializer.Deserialize<BuildManifestDto>(build.PublishedManifestJson, LumoraJson.Options)!;
+        var access = await CurrentAccessAsync(http, tokens, ct);
+        var testServers = await db.Servers.AsNoTracking()
+            .Where(s => s.IsTestInstance && s.IsEnabled && s.GameBuildId == id && s.AddToServerList)
+            .Select(s => new { s.Name, s.Address, s.Port, s.IconBase64, s.TestWhitelistJson })
+            .ToListAsync(ct);
+        var allowedTests = testServers.Where(s => IsAllowed(s.TestWhitelistJson, access?.ProfileId)).ToList();
+        BuildManifestDto manifest;
+        if (allowedTests.Count > 0)
+            manifest = BuildService.ClientManifestOf(build, build.DraftRevision);
+        else if (build.IsPublished && build.PublishedManifestJson is { } snapshot)
+            manifest = JsonSerializer.Deserialize<BuildManifestDto>(snapshot, LumoraJson.Options)!;
+        else
+            return Results.NotFound();
         var url = PublicUrl(options);
-        var servers = await db.Servers.AsNoTracking()
-            .Where(s => s.GameBuildId == id && s.IsEnabled && s.AddToServerList)
+        var publicServers = await db.Servers.AsNoTracking()
+            .Where(s => s.GameBuildId == id && !s.IsTestInstance && s.IsEnabled && s.AddToServerList)
             .OrderBy(s => s.SortOrder).ThenBy(s => s.Name)
             .ToListAsync(ct);
+        var serverEntries = publicServers.Select(s => new LauncherServerEntryDto(s.Name, s.ConnectionString, s.IconBase64))
+            .Concat(allowedTests.Select(s => new LauncherServerEntryDto(s.Name, s.Port == 25565 ? s.Address : $"{s.Address}:{s.Port}", s.IconBase64)))
+            .ToList();
 
         return Results.Json(manifest with
         {
             Files = manifest.Files.Select(f => f with { Url = $"{url}{Prefix}/files/{f.Sha1}" }).ToList(),
-            Servers = servers.Select(s => new LauncherServerEntryDto(s.Name, s.ConnectionString, s.IconBase64)).ToList(),
+            Servers = serverEntries,
         }, LumoraJson.Options);
     }
 
-    private static IResult File(string sha1, BuildFileStore store) =>
-        store.Exists(sha1)
+    private static async Task<IResult> File(string sha1, HttpContext http, LumoraDbContext db, TokenService tokens, BuildFileStore store, IMemoryCache cache, CancellationToken ct)
+    {
+        if (!store.Exists(sha1))
+            return Results.NotFound();
+        var access = await CurrentAccessAsync(http, tokens, ct);
+        var cacheKey = $"launcher-published-file:{sha1}";
+        if (!cache.TryGetValue(cacheKey, out bool isPublishedFile))
+        {
+            var candidates = await db.BuildFiles.AsNoTracking().Where(f => f.Sha1 == sha1)
+                .Join(db.Builds.AsNoTracking().Where(b => b.IsPublished), f => f.GameBuildId, b => b.Id,
+                    (f, b) => new { f.Path, b.PublishedManifestJson })
+                .ToListAsync(ct);
+            isPublishedFile = candidates.Any(c => c.PublishedManifestJson is { } json
+                && JsonSerializer.Deserialize<BuildManifestDto>(json, LumoraJson.Options)?.Files.Any(file => file.Sha1 == sha1 && file.Path == c.Path) == true);
+            if (isPublishedFile)
+                cache.Set(cacheKey, true, TimeSpan.FromMinutes(10));
+        }
+        var profileId = access?.ProfileId;
+        if (!isPublishedFile && profileId.HasValue)
+        {
+            var lists = await db.Servers.AsNoTracking()
+                .Where(s => s.IsTestInstance && s.IsEnabled && s.GameBuild != null && s.GameBuild.Files.Any(f => f.Sha1 == sha1))
+                .Select(s => s.TestWhitelistJson).ToListAsync(ct);
+            isPublishedFile = lists.Any(list => IsAllowed(list, profileId.Value));
+        }
+        return isPublishedFile
             ? Results.File(store.PathOf(sha1), "application/octet-stream", enableRangeProcessing: true)
             : Results.NotFound();
+    }
+
+    private static async Task<YggdrasilToken?> CurrentAccessAsync(HttpContext http, TokenService tokens, CancellationToken ct)
+    {
+        var header = http.Request.Headers.Authorization.ToString();
+        var token = header.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase) ? header[7..].Trim() : null;
+        return await tokens.FindUsableAsync(token, null, ct);
+    }
+
+    private static bool IsAllowed(string? whitelistJson, Guid? profileId)
+    {
+        if (profileId is null || string.IsNullOrWhiteSpace(whitelistJson))
+            return false;
+        try
+        {
+            return JsonSerializer.Deserialize<IReadOnlyList<TestWhitelistProfileDto>>(whitelistJson, LumoraJson.Options)
+                ?.Any(entry => entry.ProfileId == profileId.Value) == true;
+        }
+        catch (JsonException)
+        {
+            return false;
+        }
+    }
 
     private static async Task<IResult> Icon(Guid id, LumoraDbContext db, HttpContext http, CancellationToken ct)
     {

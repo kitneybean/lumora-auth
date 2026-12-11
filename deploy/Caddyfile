@@ -4,7 +4,8 @@
 	encode zstd gzip
 	# Build files (mods) can be large.
 	request_body {
-		max_size 1GB
+		# Match IBrowserFile/OpenReadStream's 1 GiB limit exactly (Caddy's 1GB is decimal).
+		max_size 1073741824
 	}
 	reverse_proxy web:8080
 }

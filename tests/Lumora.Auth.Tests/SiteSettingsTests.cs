@@ -15,6 +15,32 @@ namespace Lumora.Auth.Tests;
 public class SiteSettingsTests(LumoraAppFactory app)
 {
     [Fact]
+    public async Task Winter_accent_can_be_enabled_and_disabled_from_site_settings()
+    {
+        var site = app.Services.GetRequiredService<SiteSettingsService>();
+        var original = site.Current;
+        var http = app.CreateClient();
+        try
+        {
+            var edited = site.Current;
+            edited.WinterAccentEnabled = true;
+            await site.SaveAsync(edited, null);
+            var enabledPage = await http.GetStringAsync("/");
+            Assert.Contains("<body class=\"lm-seasonal\">", enabledPage, StringComparison.Ordinal);
+
+            edited.WinterAccentEnabled = false;
+            await site.SaveAsync(edited, null);
+            var disabledPage = await http.GetStringAsync("/");
+            Assert.Contains("<body class=\"\">", disabledPage, StringComparison.Ordinal);
+            Assert.DoesNotContain("lm-seasonal", disabledPage, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await site.SaveAsync(original, null);
+        }
+    }
+
+    [Fact]
     public async Task Settings_apply_immediately_and_keep_smtp_password_encrypted()
     {
         var site = app.Services.GetRequiredService<SiteSettingsService>();

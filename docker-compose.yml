@@ -10,7 +10,7 @@ services:
       POSTGRES_USER: lumora
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lumora}
     ports:
-      - "5432:5432"
+      - "${LUMORA_DB_BIND_ADDRESS:-127.0.0.1}:5432:5432"
     volumes:
       - db-data:/var/lib/postgresql/data
     healthcheck:
@@ -33,11 +33,12 @@ services:
       Lumora__PublicUrl: ${LUMORA_PUBLIC_URL:-http://localhost:8080}
       # true when the site sits behind nginx/openresty/Caddy with HTTPS (X-Forwarded-* headers are trusted then).
       Lumora__BehindProxy: ${LUMORA_BEHIND_PROXY:-false}
+      Lumora__TrustedProxies__0: ${LUMORA_TRUSTED_PROXY:-}
       Lumora__DataPath: /data
       Lumora__Admin__Email: ${LUMORA_ADMIN_EMAIL:-}
       Lumora__Admin__Password: ${LUMORA_ADMIN_PASSWORD:-}
     ports:
-      - "8080:8080"
+      - "${LUMORA_WEB_BIND_ADDRESS:-127.0.0.1}:8080:8080"
     volumes:
       - lumora-data:/data
 

@@ -1,10 +1,12 @@
 using System.Text.RegularExpressions;
+using System.Text.Json;
 using Lumora.Auth.Core.Entities;
 using Lumora.Auth.Data;
 using Lumora.Auth.Web.Security;
 using Lumora.Contracts;
 using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Options;
 
 namespace Lumora.Auth.Web.Agents;
 
@@ -12,6 +14,8 @@ namespace Lumora.Auth.Web.Agents;
 public sealed partial class AgentService(
     IDbContextFactory<LumoraDbContext> dbFactory,
     AgentConnectionManager connections,
+    AgentReleaseService releases,
+    IOptions<LumoraOptions> options,
     AuditService audit,
     TimeProvider time,
     ILogger<AgentService> logger)
@@ -81,8 +85,51 @@ public sealed partial class AgentService(
     public async Task<List<Agent>> ListAsync(CancellationToken ct = default)
     {
         await using var db = await dbFactory.CreateDbContextAsync(ct);
-        return await db.Agents.AsNoTracking().Include(a => a.Servers).OrderBy(a => a.IsRevoked).ThenBy(a => a.Name).ToListAsync(ct);
+        return await db.Agents.AsNoTracking().Include(a => a.Servers).OrderBy(a => a.IsRevoked).ThenByDescending(a => a.IsTestAgent).ThenBy(a => a.Name).ToListAsync(ct);
     }
+
+    public async Task<string?> SetTestAgentAsync(Guid agentId, bool isTestAgent, string? actor, CancellationToken ct = default)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        var agent = await db.Agents.FirstOrDefaultAsync(a => a.Id == agentId, ct);
+        if (agent is null || agent.IsRevoked)
+            return "Активный агент не найден.";
+        if (agent.IsTestAgent == isTestAgent)
+            return null;
+
+        if (isTestAgent)
+        {
+            if (string.IsNullOrWhiteSpace(agent.Hostname))
+                return "Агент ещё не сообщил имя хоста.";
+            if (!IsLinux(agent.Os))
+                return "Изолированные игровые тесты поддерживаются только на Linux.";
+            if (await db.Servers.AnyAsync(s => s.AgentId == agentId && !s.IsTestInstance, ct))
+                return "Агент с production-серверами нельзя назначить тестовым.";
+            if (await db.Agents.AnyAsync(a => a.Id != agentId && !a.IsRevoked && a.IsTestAgent
+                && a.Hostname != null && a.Hostname.ToLower() == agent.Hostname.ToLower(), ct))
+                return "На этом хосте уже назначен отдельный тестовый агент.";
+        }
+        else if (await db.Servers.AnyAsync(s => s.AgentId == agentId && s.IsTestInstance, ct))
+        {
+            return "Сначала удалите или переназначьте тестовые серверы этого агента.";
+        }
+
+        agent.IsTestAgent = isTestAgent;
+        await db.SaveChangesAsync(ct);
+        audit.Log("admin.agent.test-role", true, null, actor, null,
+            $"агент «{agent.Name}»: {(isTestAgent ? "назначен изолированным тестовым" : "тестовая роль снята")}");
+        return null;
+    }
+
+    private static bool IsLinux(string? os) => os is not null &&
+        (os.Contains("linux", StringComparison.OrdinalIgnoreCase)
+            || os.Contains("ubuntu", StringComparison.OrdinalIgnoreCase)
+            || os.Contains("debian", StringComparison.OrdinalIgnoreCase)
+            || os.Contains("fedora", StringComparison.OrdinalIgnoreCase)
+            || os.Contains("red hat", StringComparison.OrdinalIgnoreCase)
+            || os.Contains("centos", StringComparison.OrdinalIgnoreCase)
+            || os.Contains("alpine", StringComparison.OrdinalIgnoreCase)
+            || os.Contains("suse", StringComparison.OrdinalIgnoreCase));
 
     public async Task RevokeAsync(Guid agentId, string? by, CancellationToken ct = default)
     {
@@ -95,6 +142,71 @@ public sealed partial class AgentService(
         await db.SaveChangesAsync(ct);
         connections.Disconnect(agentId);
         audit.Log("admin.agent.revoke", true, null, by, null, $"агент «{agent.Name}»");
+    }
+
+    /// <summary>Removes a server from its agent, optionally deleting its local data.</summary>
+    public async Task<AgentResult> RemoveServerAsync(Guid agentId, Guid serverId, bool deleteFiles, CancellationToken ct = default)
+    {
+        AgentResult result;
+        try
+        {
+            result = await connections.InvokeAsync<AgentResult>(agentId, AgentMethods.RemoveServer, [serverId, deleteFiles], TimeSpan.FromMinutes(2), ct);
+        }
+        catch (Exception e) when (e is AgentOfflineException or OperationCanceledException or HubException or IOException)
+        {
+            result = AgentResult.Fail(e is AgentOfflineException ? e.Message : "Агент не подтвердил удаление сервера.");
+        }
+        audit.Log("admin.agent.server.remove", result.Ok, null, null, null,
+            $"сервер {serverId}; удалить файлы: {deleteFiles}" + (result.Ok ? "" : $" — {result.Error}"));
+        return result;
+    }
+
+    public async Task<AgentResult> UpdateAgentAsync(Guid agentId, string tag, string? actor, CancellationToken ct = default)
+    {
+        var agent = await FindAsync(agentId, ct);
+        if (agent is null || agent.IsRevoked)
+            return AgentResult.Fail("Агент не найден или отозван.");
+
+        AgentResult Reject(string message)
+        {
+            audit.Log("admin.agent.update", false, null, actor, null, $"агент «{agent.Name}», {tag}: {message}");
+            return AgentResult.Fail(message);
+        }
+
+        var latest = await releases.LatestAsync(ct);
+        if (latest is null || !string.Equals(latest.Tag, tag, StringComparison.Ordinal))
+            return Reject("Версия больше не является последним стабильным релизом. Обновите страницу агентов.");
+        if (!connections.IsOnline(agentId))
+            return Reject("Агент не в сети.");
+        var isWindows = agent.Os?.Contains("windows", StringComparison.OrdinalIgnoreCase) == true;
+        var isLinux = agent.Os?.Contains("linux", StringComparison.OrdinalIgnoreCase) == true;
+        if (!isLinux && !isWindows)
+            return Reject("Удалённое обновление для этой операционной системы не поддерживается.");
+        if (AgentReleaseService.CompatibleAsset(agent.Os, latest) is null)
+            return Reject("Для ОС или архитектуры агента нет пакета с проверяемой provenance.");
+
+        AgentResult result;
+        try
+        {
+            result = isWindows
+                ? await connections.InvokeAsync<AgentResult>(agentId, AgentMethods.UpdateWindowsAgent,
+                    [new AgentUpdateRequest(tag, options.Value.AgentRepository)], TimeSpan.FromSeconds(20), ct)
+                : await connections.InvokeAsync<AgentResult>(agentId, AgentMethods.UpdateAgent, [tag], TimeSpan.FromSeconds(20), ct);
+        }
+        catch (Exception e) when (e is AgentOfflineException or OperationCanceledException or HubException or IOException)
+        {
+            result = AgentResult.Fail(e is OperationCanceledException
+                ? "Агент не подтвердил запрос обновления вовремя. Проверьте его состояние перед повтором."
+                : e is AgentOfflineException ? e.Message : "Агент не смог принять запрос обновления.");
+        }
+        audit.Log("admin.agent.update", result.Ok, null, actor, null, $"агент «{agent.Name}», {tag}" + (result.Ok ? "" : $" — {result.Error}"));
+        return result;
+    }
+
+    private async Task<Agent?> FindAsync(Guid id, CancellationToken ct)
+    {
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        return await db.Agents.AsNoTracking().FirstOrDefaultAsync(a => a.Id == id, ct);
     }
 
     /// <summary>Removes a revoked agent; its servers stay on the site without an agent.</summary>
@@ -168,9 +280,13 @@ public sealed partial class AgentService(
         ParseTimes(s.BackupTimes, out _),
         s.BackupsToKeep,
         s.EulaAcceptedAt is not null,
-        s.GameBuild is { IsPublished: true } ? s.GameBuildId : null,
-        s.GameBuild is { IsPublished: true } b ? b.Revision : 0,
-        ParseProperties(s.ServerProperties, out _));
+        s.GameBuild is { IsPublished: true } || (s.IsTestInstance && s.GameBuild is not null) ? s.GameBuildId : null,
+        s.GameBuild is { IsPublished: true } b ? b.Revision : s.IsTestInstance ? s.GameBuild?.DraftRevision ?? 1 : 0,
+        ParseProperties(s.ServerProperties, out _), s.IsTestInstance,
+        s.IsTestInstance && !string.IsNullOrWhiteSpace(s.TestWhitelistJson)
+            ? JsonSerializer.Deserialize<IReadOnlyList<TestWhitelistProfileDto>>(s.TestWhitelistJson, LumoraJson.Options) ?? []
+            : [],
+        s.TestExpiresAt);
 
     /// <summary>Sends the current config of a server to its agent (if online). Also tells the old agent to forget it.</summary>
     public async Task PushConfigAsync(Guid serverId, Guid? previousAgentId = null, CancellationToken ct = default)
@@ -241,8 +357,10 @@ public sealed partial class AgentService(
 
     /// <summary>Runs a command on the server's agent and writes it to the security journal.</summary>
     public async Task<AgentResult> CommandAsync(Guid serverId, string method, object?[] args, string? actor, string? details = null,
-        TimeSpan? timeout = null, CancellationToken ct = default)
+        TimeSpan? timeout = null, CancellationToken ct = default, Guid? operationId = null)
     {
+        operationId ??= Guid.NewGuid();
+        using var operationScope = logger.BeginScope(new Dictionary<string, object> { ["OperationId"] = operationId.Value });
         var (agentId, name) = await AgentOfAsync(serverId, ct);
         AgentResult result;
         if (agentId is null)
@@ -251,15 +369,29 @@ public sealed partial class AgentService(
         {
             try
             {
-                result = await connections.InvokeAsync<AgentResult>(agentId.Value, method, args, timeout, ct);
+                var supportsOperationIds = connections.Session(agentId.Value)?.Machine?.Capabilities?.Contains("operation-ids-v1", StringComparer.Ordinal) == true;
+                var operationMethod = supportsOperationIds ? method switch
+                {
+                    AgentMethods.Install => AgentMethods.InstallWithOperation,
+                    AgentMethods.Start => AgentMethods.StartWithOperation,
+                    AgentMethods.Stop => AgentMethods.StopWithOperation,
+                    AgentMethods.Restart => AgentMethods.RestartWithOperation,
+                    AgentMethods.Kill => AgentMethods.KillWithOperation,
+                    _ => null,
+                } : null;
+                var commandArgs = operationMethod is null ? args : new object?[] { args[0], operationId.Value };
+                result = await connections.InvokeAsync<AgentResult>(agentId.Value, operationMethod ?? method, commandArgs, timeout, ct);
             }
             catch (Exception e) when (e is AgentOfflineException or OperationCanceledException or HubException or IOException)
             {
                 result = AgentResult.Fail(e is OperationCanceledException ? "Агент не ответил вовремя." : e is AgentOfflineException ? e.Message : "Агент не смог выполнить команду: " + e.Message);
             }
         }
+        result = result with { OperationId = operationId };
+        logger.LogInformation("Server command {Method} completed for {ServerId}; accepted={Accepted}; operation={OperationId}",
+            method, serverId, result.Ok, operationId);
         audit.Log($"admin.server.{method.ToLowerInvariant()}", result.Ok, null, actor, null,
-            Trim($"сервер «{name}»" + (details is null ? "" : ": " + details) + (result.Ok ? "" : " — " + result.Error), 2000));
+            Trim($"operation:{operationId:N}; сервер «{name}»" + (details is null ? "" : ": " + details) + (result.Ok ? "" : " — " + result.Error), 2000));
         return result;
     }
 

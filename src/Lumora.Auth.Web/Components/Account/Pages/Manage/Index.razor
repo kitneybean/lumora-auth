@@ -108,9 +108,9 @@
                     <ValidationSummary class="text-danger" role="alert" />
                     <div class="mb-3">
                         <label for="Input.PlayerName" class="form-label">@(profile is null ? "Ник" : "Новый ник")</label>
-                        <InputText @bind-Value="Input.PlayerName" id="Input.PlayerName" class="form-control lm-narrow" placeholder="Steve" />
-                        <div class="form-text">@ProfileService.NameRules UUID при смене ника не меняется.</div>
-                        <ValidationMessage For="() => Input.PlayerName" class="text-danger" />
+                        <InputText @bind-Value="Input.PlayerName" id="Input.PlayerName" class="form-control lm-narrow" aria-required="true" aria-describedby="manage-player-name-help manage-player-name-error" placeholder="Steve" />
+                        <div id="manage-player-name-help" class="form-text">@ProfileService.NameRules UUID при смене ника не меняется.</div>
+                        <FieldValidationMessage For="() => Input.PlayerName" Id="manage-player-name-error" />
                     </div>
                     <button type="submit" class="btn btn-primary">@(profile is null ? "Создать профиль" : "Сменить ник")</button>
                 </EditForm>

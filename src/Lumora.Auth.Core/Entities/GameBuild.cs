@@ -29,6 +29,12 @@ public class GameBuild
     /// <summary>Incremented on every publish so launchers know they must resync.</summary>
     public int Revision { get; set; }
 
+    /// <summary>Incremented whenever working build contents change; test clients use this revision.</summary>
+    public int DraftRevision { get; set; } = 1;
+
+    /// <summary>When enabled, the current draft must pass an isolated server startup check before publishing.</summary>
+    public bool RequirePassedTestBeforePublish { get; set; }
+
     public bool IsPublished { get; set; }
 
     /// <summary>When the current revision was published.</summary>

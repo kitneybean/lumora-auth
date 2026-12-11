@@ -147,8 +147,41 @@ authlib-injector (AGPL-3.0, [исходники](https://github.com/yushijinhun/
 
 **Обновление:** `git pull && docker compose up -d --build` (миграции базы применяются сами).
 
+### Кандидат релиза и staging
+
+Для сборки кандидата откройте GitHub Actions → **Build Lumora Auth candidate image**, укажите полный SHA коммита
+из `main` и запустите workflow. Он запускает `dotnet test`, публикует образ в GHCR и выводит неизменяемый
+digest (`ghcr.io/kitneybean/lumora-auth@sha256:…`). Workflow не создаёт GitHub Release и не переключает production.
+
+На сервере с существующим `deploy/.env` задайте отдельные staging-пароли из `.env.example`. Если образ GHCR
+приватный, заранее выполните `docker login ghcr.io` с credential, имеющим только `read:packages`. Затем запустите:
+
+```bash
+bash deploy/staging.sh ghcr.io/kitneybean/lumora-auth@sha256:<digest>
+```
+
+Staging использует отдельные `staging-db-data` и `lumora-staging-data`, не копирует production-БД/файлы и
+доступен только на `127.0.0.1:8081`. Для проверки из SSH-туннеля можно открыть локальный порт 8081.
+
+### Продвижение панели через админку
+
+Подготовьте Linux-хост с Docker Compose и GitHub Actions self-hosted runner с меткой `lumora-deploy`.
+Для обоих environments задайте variables `LUMORA_DEPLOY_ROOT` (путь к действующей папке `deploy/`, где лежат
+production `.env` и compose-файл) и `LUMORA_DEPLOY_STATE_DIR` (общая state-папка; runner должен иметь право записи).
+Создайте GitHub environments `staging` и `production`; для `production` включите required reviewers. Runner
+исполняет только фиксированные скрипты
+репозитория, web-контейнер не получает Docker socket.
+
+В админке откройте «Обновление панели», сохраните fine-grained GitHub token только для этого репозитория с
+разрешением Actions read/write и вставьте digest кандидата. Сначала отправьте его в staging. Production-кнопка
+разблокируется после успешного staging workflow для того же digest, а GitHub дополнительно запросит одобрение
+защищённого environment. Скрипт production перед переключением делает резервную копию базы и `/data`, проверяет
+health check и при ошибке возвращает предыдущий образ. Резервная копия базы остаётся для ручного восстановления,
+если новая версия уже изменила схему. Реальные GitHub jobs не запускались при разработке этого интерфейса.
+
 **Бэкапы:** `deploy/backup.sh` — дамп базы и папка данных (ключ подписи скинов, скины, файлы сборок) в
-`deploy/backups/`, хранит 14 последних. Поставьте в cron, например `0 4 * * * /opt/lumora-auth/deploy/backup.sh`,
+`deploy/backups/`, хранит 14 последних. Автоматический rollout сохраняет отдельную копию в `deploy/backups/rollout-*`.
+Поставьте также регулярный cron, например `0 4 * * * /opt/lumora-auth/deploy/backup.sh`,
 и копируйте бэкапы на другой сервер. Восстановление: `deploy/restore.sh <dump> <tar.gz>`.
 
 Сайт за своим прокси (nginx и т. п.): пробросьте заголовки `X-Forwarded-For/Proto/Host` и задайте

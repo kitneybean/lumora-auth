@@ -18,6 +18,7 @@ public sealed class SiteSettingsService(
     IOptions<IdentityOptions> identity)
 {
     private readonly IDataProtector _protector = dataProtection.CreateProtector("Lumora.SiteSettings.Smtp");
+    private readonly IDataProtector _deploymentProtector = dataProtection.CreateProtector("Lumora.SiteSettings.GitHubActions");
     private volatile SiteSettings _current = Defaults(options.Value);
 
     /// <summary>Copy of the current settings.</summary>
@@ -52,6 +53,7 @@ public sealed class SiteSettingsService(
 
         row.ServerName = string.IsNullOrWhiteSpace(edited.ServerName) ? "Lumora" : edited.ServerName.Trim();
         row.RegistrationOpen = edited.RegistrationOpen;
+        row.WinterAccentEnabled = edited.WinterAccentEnabled;
         row.RequireConfirmedEmail = edited.RequireConfirmedEmail;
         row.TokenLifetimeDays = Math.Clamp(edited.TokenLifetimeDays, 1, 365);
         row.MaxTokensPerUser = Math.Clamp(edited.MaxTokensPerUser, 1, 100);
@@ -68,6 +70,34 @@ public sealed class SiteSettingsService(
         await db.SaveChangesAsync(ct);
         Apply(row);
     }
+
+    /// <summary>Stores a GitHub Actions token encrypted; null keeps the current token and empty clears it.</summary>
+    public async Task SaveGitHubActionsTokenAsync(string? token, CancellationToken ct = default)
+    {
+        if (token is { Length: > 500 })
+            throw new InvalidOperationException("GitHub token is too long.");
+        await using var db = await dbFactory.CreateDbContextAsync(ct);
+        var row = await db.SiteSettings.FirstOrDefaultAsync(s => s.Id == SiteSettings.SingletonId, ct);
+        if (row is null)
+        {
+            row = Defaults(options.Value);
+            db.SiteSettings.Add(row);
+        }
+        if (token is not null)
+            row.GitHubActionsTokenProtected = string.IsNullOrWhiteSpace(token) ? null : _deploymentProtector.Protect(token.Trim());
+        row.UpdatedAt = DateTimeOffset.UtcNow;
+        await db.SaveChangesAsync(ct);
+        Apply(row);
+    }
+
+    public string? GitHubActionsToken(SiteSettings settings)
+    {
+        if (settings.GitHubActionsTokenProtected is null) return null;
+        try { return _deploymentProtector.Unprotect(settings.GitHubActionsTokenProtected); }
+        catch (System.Security.Cryptography.CryptographicException) { return null; }
+    }
+
+    public bool GitHubActionsConfigured => _current.GitHubActionsTokenProtected is not null;
 
     /// <summary>Decrypted SMTP password, or null.</summary>
     public string? SmtpPassword(SiteSettings settings)

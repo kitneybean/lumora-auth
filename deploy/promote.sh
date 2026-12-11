@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+set -euo pipefail
+COMPOSE_PROJECT=lumora-auth
+
+IMAGE="${1:-}"
+if [[ ! "$IMAGE" =~ ^ghcr\.io/kitneybean/lumora-auth@sha256:[0-9a-f]{64}$ ]]; then
+  echo "usage: deploy/promote.sh ghcr.io/kitneybean/lumora-auth@sha256:<64 lowercase hex chars>" >&2
+  exit 2
+fi
+OPERATION_ID="${OPERATION_ID:-manual}"
+if [[ "$OPERATION_ID" != manual && ! "$OPERATION_ID" =~ ^[0-9a-f]{32}$ ]]; then
+  echo "OPERATION_ID must be 32 lowercase hexadecimal characters." >&2
+  exit 2
+fi
+log_event() { printf 'lumora_deploy operation_id=%s target=production event=%s image=%s\n' "$OPERATION_ID" "$1" "$IMAGE"; }
+on_error() { local status=$?; printf 'lumora_deploy operation_id=%s target=production event=failed exit_code=%s image=%s\n' "$OPERATION_ID" "$status" "$IMAGE" >&2; exit "$status"; }
+trap on_error ERR
+log_event started
+
+SCRIPT_ROOT="$(cd "$(dirname "$0")" && pwd)"
+ROOT="${LUMORA_DEPLOY_ROOT:-$SCRIPT_ROOT}"
+cd "$ROOT"
+[[ -f docker-compose.yml ]] || { echo "LUMORA_DEPLOY_ROOT must point to the live deploy directory." >&2; exit 1; }
+STATE_DIR="${LUMORA_DEPLOY_STATE_DIR:-/var/lib/lumora-deploy}"
+STAGED="$(cat "$STATE_DIR/staging-image.digest" 2>/dev/null || true)"
+[[ "$STAGED" == "$IMAGE" ]] || { echo "This exact digest has not passed staging on this host." >&2; exit 1; }
+[[ -f .env ]] || { echo "deploy/.env is required." >&2; exit 1; }
+
+# Refuse to promote if Compose would attach production to new/empty volumes.
+DB_CONTAINER="$(docker compose -p "$COMPOSE_PROJECT" ps -q db)"
+WEB_CONTAINER="$(docker compose -p "$COMPOSE_PROJECT" ps -q web)"
+[[ -n "$DB_CONTAINER" && -n "$WEB_CONTAINER" ]] || { echo "Production db and web containers must already be running under project $COMPOSE_PROJECT." >&2; exit 1; }
+DB_VOLUME="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/var/lib/postgresql/data"}}{{.Name}}{{end}}{{end}}' "$DB_CONTAINER")"
+DATA_VOLUME="$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "$WEB_CONTAINER")"
+[[ "$DB_VOLUME" == "${COMPOSE_PROJECT}_db-data" ]] || { echo "Refusing promotion: unexpected production database volume '$DB_VOLUME'. Expected ${COMPOSE_PROJECT}_db-data." >&2; exit 1; }
+[[ "$DATA_VOLUME" == "${COMPOSE_PROJECT}_lumora-data" ]] || { echo "Refusing promotion: unexpected production data volume '$DATA_VOLUME'. Expected ${COMPOSE_PROJECT}_lumora-data." >&2; exit 1; }
+
+STAMP="$(date +%Y%m%d-%H%M%S)"
+BACKUP_DIR="$ROOT/backups/rollout-$STAMP"
+bash "$SCRIPT_ROOT/backup.sh" "$BACKUP_DIR"
+log_event backup-created
+
+OLD_IMAGE="$(sed -n 's/^LUMORA_IMAGE=//p' .env | tail -n 1)"
+if [[ -z "$OLD_IMAGE" ]]; then
+  OLD_IMAGE="lumora-auth:rollback-$STAMP"
+  RUNNING_IMAGE="$(docker inspect --format '{{.Image}}' "$WEB_CONTAINER")"
+  docker tag "$RUNNING_IMAGE" "$OLD_IMAGE"
+fi
+
+write_image() {
+  local image="$1" tmp
+  tmp="$(mktemp .env.image.XXXXXX)"
+  awk -v image="$image" 'BEGIN { written=0 } /^LUMORA_IMAGE=/ { if (!written) print "LUMORA_IMAGE=" image; written=1; next } { print } END { if (!written) print "LUMORA_IMAGE=" image }' .env > "$tmp"
+  chmod --reference=.env "$tmp"
+  mv -f "$tmp" .env
+}
+
+health_check() {
+  local container health
+  for _ in {1..60}; do
+    container="$(docker compose -p "$COMPOSE_PROJECT" ps -q web)"
+    if [[ -n "$container" ]]; then
+      health="$(docker inspect --format '{{.State.Health.Status}}' "$container" 2>/dev/null || true)"
+      [[ "$health" == healthy ]] && return 0
+      [[ "$health" == unhealthy ]] && return 1
+    fi
+    sleep 2
+  done
+  return 1
+}
+
+docker pull "$IMAGE"
+write_image "$IMAGE"
+if docker compose -p "$COMPOSE_PROJECT" up -d --no-build web && health_check; then
+  printf '%s\n' "$IMAGE" > "$STATE_DIR/production-image.digest.tmp"
+  mv -f "$STATE_DIR/production-image.digest.tmp" "$STATE_DIR/production-image.digest"
+  log_event healthy
+  echo "Production is healthy on $IMAGE. Backup: $BACKUP_DIR"
+  exit 0
+fi
+
+log_event candidate-health-check-failed
+echo "Candidate failed health check; restoring the previous web image." >&2
+write_image "$OLD_IMAGE"
+docker compose -p "$COMPOSE_PROJECT" up -d --no-build web || true
+if health_check; then
+  log_event previous-image-restored
+  echo "Previous web image is healthy again. Database backup retained at $BACKUP_DIR." >&2
+else
+  log_event rollback-health-check-failed
+  echo "Previous web image did not recover; database backup retained at $BACKUP_DIR." >&2
+fi
+exit 1

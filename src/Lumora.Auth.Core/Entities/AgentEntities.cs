@@ -28,6 +28,9 @@ public class Agent
 
     public long MemoryMb { get; set; }
 
+    /// <summary>Dedicated agent process for isolated test servers; it must not own production servers.</summary>
+    public bool IsTestAgent { get; set; }
+
     public bool IsRevoked { get; set; }
 
     public DateTimeOffset? RevokedAt { get; set; }

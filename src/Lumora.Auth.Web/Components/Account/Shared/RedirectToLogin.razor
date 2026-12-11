@@ -1,8 +1,13 @@
-﻿@inject NavigationManager NavigationManager
+@inject NavigationManager NavigationManager
+@inject Microsoft.Extensions.Options.IOptions<Lumora.Auth.Web.LumoraOptions> Options
 
 @code {
     protected override void OnInitialized()
     {
-        NavigationManager.NavigateTo($"Account/Login?returnUrl={Uri.EscapeDataString(NavigationManager.Uri)}", forceLoad: true);
+        // Use the configured public origin so an upstream proxy's HTTP backend
+        // scheme can never send an administrator to a plaintext login page.
+        var publicUrl = Options.Value.PublicUrl.TrimEnd('/');
+        var returnUrl = NavigationManager.ToBaseRelativePath(NavigationManager.Uri);
+        NavigationManager.NavigateTo($"{publicUrl}/Account/Login?returnUrl={Uri.EscapeDataString(returnUrl)}", forceLoad: true);
     }
 }

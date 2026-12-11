@@ -1,0 +1,11 @@
+@typeparam TValue
+@using System.Linq.Expressions
+
+<div id="@Id" aria-live="polite" aria-atomic="true">
+    <ValidationMessage For="@For" class="text-danger" />
+</div>
+
+@code {
+    [Parameter, EditorRequired] public Expression<Func<TValue>> For { get; set; } = default!;
+    [Parameter, EditorRequired] public string Id { get; set; } = "";
+}

@@ -22,8 +22,8 @@
     <ValidationSummary class="text-danger" role="alert" />
     <div class="mb-3">
         <label for="Input.TwoFactorCode" class="form-label">Код из приложения</label>
-        <InputText @bind-Value="Input.TwoFactorCode" id="Input.TwoFactorCode" class="form-control lm-code-input" autocomplete="one-time-code" inputmode="numeric" placeholder="000 000" />
-        <ValidationMessage For="() => Input.TwoFactorCode" class="text-danger" />
+        <InputText @bind-Value="Input.TwoFactorCode" id="Input.TwoFactorCode" class="form-control lm-code-input" autocomplete="one-time-code" inputmode="numeric" aria-required="true" aria-describedby="login-2fa-code-error" placeholder="000 000" />
+        <FieldValidationMessage For="() => Input.TwoFactorCode" Id="login-2fa-code-error" />
     </div>
     @if (!isAdmin)
     {
@@ -95,7 +95,7 @@
 
     private sealed class InputModel
     {
-        [Required]
+        [Required(ErrorMessage = "Введите код из приложения.")]
         [StringLength(7, ErrorMessage = "Код — 6 цифр.", MinimumLength = 6)]
         [DataType(DataType.Text)]
         [Display(Name = "Код")]

@@ -1,6 +1,8 @@
 using System.Security.Claims;
 using Lumora.Auth.Data;
+using Microsoft.AspNetCore.Authentication;
 using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Identity;
 
 namespace Lumora.Auth.Web.Security;
 
@@ -11,6 +13,9 @@ public static class Policies
 
     /// <summary>A registered Lumora Agent (key in the Authorization header).</summary>
     public const string Agent = "Agent";
+
+    /// <summary>Either an MFA admin browser session or a scoped MCP bearer key.</summary>
+    public const string Mcp = "McpAccess";
 
     /// <summary>Identity adds amr=mfa to the cookie after a two-factor sign-in.</summary>
     public static bool HasMfa(ClaimsPrincipal user) => user.HasClaim("amr", "mfa");
@@ -32,6 +37,9 @@ public static class SecuritySetup
             c.DefaultRequestHeaders.UserAgent.ParseAdd("LumoraAuth/1.0 (blocklist update)");
         });
         services.AddLumoraRateLimits(config);
+        services.AddAuthentication()
+            .AddScheme<AuthenticationSchemeOptions, Lumora.Auth.Web.Mcp.McpBearerAuthenticationHandler>(
+                Lumora.Auth.Web.Mcp.McpBearerAuthenticationHandler.SchemeName, _ => { });
 
         var requireMfa = config.GetValue("Lumora:Security:RequireAdmin2fa", true);
         services.AddAuthorizationBuilder()
@@ -40,7 +48,12 @@ public static class SecuritySetup
                 .RequireAssertion(ctx => !requireMfa || Policies.HasMfa(ctx.User)))
             .AddPolicy(Policies.Agent, p => p
                 .AddAuthenticationSchemes(Lumora.Auth.Web.Agents.AgentAuthenticationHandler.SchemeName)
-                .RequireRole(Lumora.Auth.Web.Agents.AgentAuthenticationHandler.Role));
+                .RequireRole(Lumora.Auth.Web.Agents.AgentAuthenticationHandler.Role))
+            .AddPolicy(Policies.Mcp, p => p
+                .AddAuthenticationSchemes(IdentityConstants.ApplicationScheme, Lumora.Auth.Web.Mcp.McpBearerAuthenticationHandler.SchemeName)
+                .RequireRole(Roles.Admin, Lumora.Auth.Web.Mcp.McpBearerAuthenticationHandler.Role)
+                .RequireAssertion(ctx => ctx.User.IsInRole(Lumora.Auth.Web.Mcp.McpBearerAuthenticationHandler.Role)
+                    || !requireMfa || Policies.HasMfa(ctx.User)));
         return services;
     }
 
@@ -53,6 +66,8 @@ public static class SecuritySetup
         if (!env.IsDevelopment() && o.PublicUrl.StartsWith("https://", StringComparison.OrdinalIgnoreCase) && !o.BehindProxy)
             yield return "Сайт работает по HTTPS через прокси, но не знает об этом: включите Lumora__BehindProxy=true " +
                          "и передайте заголовки X-Forwarded-* в nginx. Без этого cookies входа не защищены, а баны видят адрес прокси.";
+        if (!env.IsDevelopment() && o.BehindProxy && o.TrustedProxies.Count == 0)
+            yield return "Не задан Lumora__TrustedProxies: укажите точный IP reverse proxy, иначе X-Forwarded-* не будут приняты.";
         if (!o.Security.RequireAdmin2fa)
             yield return "Двухфакторная защита для админов выключена (Lumora:Security:RequireAdmin2fa).";
         if (o.Security.BlocklistUrls.Count == 0)

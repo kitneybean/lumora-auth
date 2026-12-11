@@ -33,6 +33,7 @@ public sealed class ShowcaseService(
         using var scope = scopes.CreateScope();
         var db = scope.ServiceProvider.GetRequiredService<LumoraDbContext>();
         var servers = await db.Servers.AsNoTracking()
+            .Where(s => !s.IsTestInstance)
             .OrderBy(s => s.SortOrder).ThenBy(s => s.Name)
             .Select(s => new
             {
