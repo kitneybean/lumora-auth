@@ -69,7 +69,7 @@ public sealed class LumoraMcpTools(
         }, Json);
     }
 
-    [McpServerTool, Description("Returns a sanitized operational snapshot: application/database health, agent versions, server states, recent test outcomes, failure categories, audit timeline, and recent agent operation lifecycle events. Agent events contain only timestamp, fixed operation category, outcome, and operationId; excludes player data, IPs, hostnames, console/chat, raw errors, and audit details.")]
+    [McpServerTool, Description("Returns a sanitized operational snapshot: application/database health, agent versions, server states, recent test outcomes with safe failure stages/categories, audit timeline, and recent agent operation lifecycle events. Agent events contain only timestamp, fixed operation category, outcome, and operationId; excludes player data, IPs, hostnames, console/chat, raw errors, and audit details.")]
     public async Task<string> GetDiagnostics(CancellationToken cancellationToken = default) =>
         JsonSerializer.Serialize(await diagnostics.CreateAsync(cancellationToken), Json);
 
@@ -142,7 +142,7 @@ public sealed class LumoraMcpTools(
             failureStage = stage;
             failureCategory = e is OperationCanceledException ? "cancelled" : SafeFailureCategory(e);
             details = e is OperationCanceledException
-                ? "Startup check was cancelled; cleanup was requested."
+                ? $"Startup check was cancelled during {failureStage}; cleanup was requested."
                 : $"Startup check failed during {failureStage} ({failureCategory}).";
             var current = connections.Status(id, server.AgentId);
             if (current?.State is ManagedServerState.Running or ManagedServerState.Starting)

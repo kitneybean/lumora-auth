@@ -28,7 +28,7 @@ public sealed class DiagnosticsExportService(
     public sealed record OperationTraceSnapshot(DateTimeOffset At, Guid OperationId, string Operation, string Outcome);
 
     public sealed record TestSnapshot(Guid? OperationId, Guid BuildId, Guid TestServerId, int DraftRevision, bool Passed,
-        DateTimeOffset StartedAt, DateTimeOffset CompletedAt, string? FailureCategory);
+        DateTimeOffset StartedAt, DateTimeOffset CompletedAt, string? FailureCategory, string? FailureStage);
 
     public sealed record AuditSnapshot(DateTimeOffset At, string Action, bool Success, Guid? OperationId);
 
@@ -121,7 +121,8 @@ public sealed class DiagnosticsExportService(
             Math.Max(0, process.WorkingSet64 / 1024 / 1024), databaseReachable, pendingMigrationCount, pendingMigrations,
             agentSnapshots, serverSnapshots,
             tests.OrderByDescending(run => run.CompletedAt).Select(run => new TestSnapshot(ExtractOperationId(run.Details), run.GameBuildId, run.TestServerId,
-                run.DraftRevision, run.Passed, run.StartedAt, run.CompletedAt, run.Passed ? null : ErrorCategory(run.Details))).ToArray(),
+                run.DraftRevision, run.Passed, run.StartedAt, run.CompletedAt,
+                run.Passed ? null : ErrorCategory(run.Details), run.Passed ? null : TestFailureStage(run.Details))).ToArray(),
             failedActions.OrderByDescending(item => item.At).Select(item => new AuditSnapshot(item.At, SafeAction(item.Action), item.Success,
                 ExtractOperationId(item.Details))).ToArray(),
             operationEvents.Select(item => (Item: item, OperationId: ExtractOperationId(item.Details)))
@@ -147,12 +148,25 @@ public sealed class DiagnosticsExportService(
     {
         if (string.IsNullOrWhiteSpace(error)) return null;
         var value = error.ToLowerInvariant();
+        if (value.Contains("cancelled") || value.Contains("canceled") || value.Contains("отмен")) return "cancelled";
         if (value.Contains("timeout") || value.Contains("timed out") || value.Contains("время ожидания")) return "timeout";
         if (value.Contains("memory") || value.Contains("outofmemory") || value.Contains("памят")) return "memory";
         if (value.Contains("java") || value.Contains("jvm") || value.Contains("minecraft")) return "runtime";
         if (value.Contains("http") || value.Contains("network") || value.Contains("connection") || value.Contains("сеть")) return "network";
         if (value.Contains("install") || value.Contains("download") || value.Contains("установ")) return "install";
         return "other";
+    }
+
+    private static string? TestFailureStage(string? details)
+    {
+        if (string.IsNullOrWhiteSpace(details)) return null;
+        var value = details.ToLowerInvariant();
+        foreach (var stage in new[] { "install", "prepare", "start", "stop" })
+            if (value.Contains($"during {stage} (", StringComparison.Ordinal)
+                || value.Contains($"cancelled during {stage};", StringComparison.Ordinal)
+                || value.Contains($"canceled during {stage};", StringComparison.Ordinal))
+                return stage;
+        return null;
     }
 
     private static string SafeAction(string action) =>
