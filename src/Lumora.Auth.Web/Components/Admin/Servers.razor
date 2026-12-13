@@ -135,6 +135,27 @@
                         <label class="form-check-label" for="srv-auto">Сразу подключаться при запуске игры</label>
                     </div>
                     @if (error is not null) { <div class="alert alert-danger py-2">@error</div> }
+                    @if (!isNew && confirmDelete)
+                    {
+                        <div class="alert alert-warning py-2">
+                            @if (edit.IsTestInstance)
+                            {
+                                <div>Будут удалены каталог тестового сервера, мир и его резервные копии. Агент должен быть в сети.</div>
+                                <div class="form-check mt-2">
+                                    <input class="form-check-input" type="checkbox" id="confirm-server-delete" @bind="deleteEffectsConfirmed" />
+                                    <label class="form-check-label" for="confirm-server-delete">Подтверждаю удаление данных тестового сервера.</label>
+                                </div>
+                            }
+                            else
+                            {
+                                <div>Запись исчезнет из панели и списка лаунчера. Каталог и мир на игровом хосте останутся, но сервер будет отвязан от панели. Для проверки сборки используйте «Создать тестовую копию».</div>
+                                <div class="form-check mt-2">
+                                    <input class="form-check-input" type="checkbox" id="confirm-server-delete" @bind="deleteEffectsConfirmed" />
+                                    <label class="form-check-label" for="confirm-server-delete">Подтверждаю удаление записи сервера из панели.</label>
+                                </div>
+                            }
+                        </div>
+                    }
                     <div class="d-flex gap-2">
                         <button class="btn btn-primary" @onclick="SaveAsync">Сохранить</button>
                         <button class="btn btn-outline-secondary" @onclick="() => edit = null">Отмена</button>
@@ -142,15 +163,11 @@
                         {
                             @if (!confirmDelete)
                             {
-                                <button class="btn btn-outline-danger ms-auto" @onclick="() => confirmDelete = true">Удалить</button>
+                                <button class="btn btn-outline-danger ms-auto" @onclick="ConfirmDelete">Удалить</button>
                             }
                             else
                             {
-                                @if (edit.IsTestInstance)
-                                {
-                                    <div class="alert alert-warning py-2 mt-2 mb-0 w-100">При подтверждении будут удалены каталог тестового сервера, мир и его бэкапы. Агент должен быть в сети.</div>
-                                }
-                                <button class="btn btn-danger ms-auto" @onclick="DeleteAsync">Точно удалить</button>
+                                <button class="btn btn-danger ms-auto" @onclick="DeleteAsync" disabled="@(!deleteEffectsConfirmed)">@(edit.IsTestInstance ? "Удалить тестовую копию" : "Удалить запись из панели")</button>
                             }
                         }
                     </div>
@@ -171,6 +188,7 @@
     private GameServer? edit;
     private bool isNew;
     private bool confirmDelete;
+    private bool deleteEffectsConfirmed;
     private bool busyTest;
     private string? error;
     private string? saved;
@@ -212,6 +230,7 @@
     {
         isNew = true;
         confirmDelete = false;
+        deleteEffectsConfirmed = false;
         error = null;
         edit = new GameServer
         {
@@ -226,6 +245,7 @@
     {
         isNew = false;
         confirmDelete = false;
+        deleteEffectsConfirmed = false;
         error = null;
         edit = new GameServer
         {
@@ -273,7 +293,7 @@
 
     private async Task DeleteAsync()
     {
-        if (edit is null)
+        if (edit is null || !deleteEffectsConfirmed)
             return;
         error = await ServersService.DeleteAsync(edit.Id);
         if (error is not null)
@@ -282,6 +302,12 @@
         saved = $"Сервер «{edit.Name}» удалён.";
         edit = null;
         await ReloadAsync();
+    }
+
+    private void ConfirmDelete()
+    {
+        confirmDelete = true;
+        deleteEffectsConfirmed = false;
     }
 
     private async Task CreateTestAsync()
