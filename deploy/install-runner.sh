@@ -41,7 +41,7 @@ fi
 
 if [[ ! -x "$RUNNER_DIR/runsvc.sh" ]]; then
   [[ -f "$RUNNER_DIR/bin/runsvc.sh" ]] || fail "runner service entry point is missing"
-  install -o "$RUNNER_USER:$RUNNER_USER" -m 755 "$RUNNER_DIR/bin/runsvc.sh" "$RUNNER_DIR/runsvc.sh"
+  install -o "$RUNNER_USER" -g "$RUNNER_USER" -m 755 "$RUNNER_DIR/bin/runsvc.sh" "$RUNNER_DIR/runsvc.sh"
 fi
 if [[ ! -f "$UNIT" ]]; then
   (cd "$RUNNER_DIR" && ./svc.sh install "$RUNNER_USER")
