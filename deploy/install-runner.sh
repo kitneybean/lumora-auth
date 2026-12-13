@@ -18,6 +18,7 @@ RUNNER_URL="https://github.com/actions/runner/releases/download/v${RUNNER_VERSIO
 UNIT="/etc/systemd/system/actions.runner.kitneybean-lumora-auth.${RUNNER_NAME}.service"
 
 IFS= read -r REGISTRATION_TOKEN || fail "runner registration token is required on stdin"
+REGISTRATION_TOKEN="${REGISTRATION_TOKEN%$'\r'}"
 [[ "$REGISTRATION_TOKEN" =~ ^[A-Za-z0-9_-]+$ ]] || fail "invalid runner registration token format"
 [[ -d "$RUNNER_DIR" && ! -L "$RUNNER_DIR" ]] || fail "runner directory is missing or symlinked"
 [[ "$(stat -c %U "$RUNNER_DIR")" == "$RUNNER_USER" ]] || fail "runner directory must belong to $RUNNER_USER"
