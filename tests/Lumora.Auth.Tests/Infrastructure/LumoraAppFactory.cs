@@ -53,6 +53,7 @@ public sealed class LumoraAppFactory : WebApplicationFactory<Program>, IAsyncLif
                 o.LauncherRepository = ""; // no GitHub calls from tests
             });
             services.AddSingleton<Microsoft.AspNetCore.Hosting.IStartupFilter, TestClientIpFilter>();
+            services.AddSingleton<Microsoft.AspNetCore.Hosting.IStartupFilter, TestExceptionEndpointFilter>();
         });
     }
 
@@ -70,6 +71,16 @@ public sealed class LumoraAppFactory : WebApplicationFactory<Program>, IAsyncLif
                 await nextMiddleware();
             });
             next(app);
+        };
+    }
+
+    private sealed class TestExceptionEndpointFilter : Microsoft.AspNetCore.Hosting.IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            next(app);
+            app.Map("/__test/error", branch => branch.Run(_ =>
+                throw new InvalidOperationException("Sensitive test exception marker.")));
         };
     }
 
