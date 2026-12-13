@@ -11,4 +11,7 @@ public static class TestServerLimits
 
     /// <summary>Soft disk threshold checked periodically by the agent; this is not a filesystem quota.</summary>
     public const long DiskLimitMb = 10 * 1024;
+
+    /// <summary>Keep this much free on the hosting volume for production services and safe recovery.</summary>
+    public const long MinimumFreeDiskMb = 4 * 1024;
 }
