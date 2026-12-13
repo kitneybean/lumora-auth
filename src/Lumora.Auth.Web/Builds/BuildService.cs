@@ -223,6 +223,7 @@ public sealed class BuildService(
         }
 
         EnsureImportBudget(files, mrpackImport?.Files);
+        EnsureUniqueImportPaths(files, mrpackImport?.Files);
         var staged = mrpackImport is null
             ? new List<StagedFile>()
             : await DownloadMrpackFilesAsync(mrpackImport, progress, skipped, ct);
@@ -283,6 +284,23 @@ public sealed class BuildService(
             if (size > MaxImportTotalBytes - total)
                 throw new InvalidDataException($"Import exceeds the {MaxImportTotalBytes}-byte total uncompressed limit.");
             total += size;
+        }
+    }
+
+    private static void EnsureUniqueImportPaths(
+        IReadOnlyList<(ZipArchiveEntry Entry, string Path, FileSide? Side)> entries,
+        IReadOnlyList<MrpackFile>? downloads)
+    {
+        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (_, rawPath, _) in entries)
+            Add(BuildPath.Normalize(rawPath));
+        foreach (var file in downloads ?? [])
+            Add(BuildPath.Normalize(file.Path));
+
+        void Add(string? path)
+        {
+            if (path is not null && !paths.Add(path))
+                throw new InvalidDataException($"Import contains duplicate file path (case-insensitive): '{path}'.");
         }
     }
 
