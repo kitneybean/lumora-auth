@@ -73,7 +73,7 @@ public sealed class LumoraMcpTools(
     public async Task<string> GetDiagnostics(CancellationToken cancellationToken = default) =>
         JsonSerializer.Serialize(await diagnostics.CreateAsync(cancellationToken), Json);
 
-    [McpServerTool, Description("Runs a bounded startup smoke check on an isolated test server: install current draft, start until ready, stop, and save the result. Never publishes a build. Takes up to 32 minutes.")]
+    [McpServerTool, Description("Runs a bounded startup smoke check on an isolated test server: install current draft, start until ready, stop, and save the result. Returns a safe failure stage/category without raw logs. Never publishes a build. Takes up to 32 minutes.")]
     public async Task<string> RunTestServerStartup(string serverId, CancellationToken cancellationToken = default)
     {
         if (!Guid.TryParse(serverId, out var id)) return "serverId must be a GUID.";
@@ -88,6 +88,9 @@ public sealed class LumoraMcpTools(
         var revision = server.GameBuild.DraftRevision;
         var accessKeyId = CurrentAccessKeyId;
         var passed = false;
+        var stage = "install";
+        string? failureStage = null;
+        string? failureCategory = null;
         var details = "Test did not complete.";
         try
         {
@@ -106,6 +109,7 @@ public sealed class LumoraMcpTools(
                     throw new InvalidOperationException(status?.LastError ?? "Draft installation timed out or reported another revision.");
             }
 
+            stage = "prepare";
             status = connections.Status(id, server.AgentId);
             if (status?.State is ManagedServerState.Running or ManagedServerState.Starting)
             {
@@ -115,6 +119,7 @@ public sealed class LumoraMcpTools(
                     ?? throw new TimeoutException("Running server did not stop in two minutes.");
             }
 
+            stage = "start";
             var priorError = status?.LastError;
             var start = await agents.CommandAsync(id, AgentMethods.Start, [id], Actor, "test startup", ct: cancellationToken, operationId: operationId);
             if (!start.Ok) throw new InvalidOperationException(start.Error ?? "Agent rejected start.");
@@ -123,18 +128,22 @@ public sealed class LumoraMcpTools(
             if (status.State != ManagedServerState.Running || status.LastError is not null)
                 throw new InvalidOperationException(status.LastError ?? "Server stopped before becoming ready.");
 
+            stage = "stop";
             var stop = await agents.CommandAsync(id, AgentMethods.Stop, [id], Actor, "stop after startup check", ct: cancellationToken, operationId: operationId);
             if (!stop.Ok) throw new InvalidOperationException(stop.Error ?? "Server started but stop was rejected.");
             if (await WaitForAsync(id, server.AgentId, s => s.State == ManagedServerState.Stopped, TimeSpan.FromMinutes(2), cancellationToken, accessKeyId) is null)
                 throw new TimeoutException("Server started but did not stop in two minutes.");
             passed = true;
+            stage = "complete";
             details = $"Draft revision {revision} installed, server became ready and stopped normally.";
         }
         catch (Exception e)
         {
+            failureStage = stage;
+            failureCategory = e is OperationCanceledException ? "cancelled" : SafeFailureCategory(e);
             details = e is OperationCanceledException
                 ? "Startup check was cancelled; cleanup was requested."
-                : $"Startup check failed ({SafeFailureCategory(e)}).";
+                : $"Startup check failed during {failureStage} ({failureCategory}).";
             var current = connections.Status(id, server.AgentId);
             if (current?.State is ManagedServerState.Running or ManagedServerState.Starting)
                 await agents.CommandAsync(id, AgentMethods.Stop, [id], Actor, "stop after failed startup check", timeout: TimeSpan.FromSeconds(30), ct: CancellationToken.None, operationId: operationId);
@@ -144,7 +153,8 @@ public sealed class LumoraMcpTools(
             await builds.RecordTestRunAsync(buildId, id, revision, passed, started, $"operation:{operationId:N}; {details}", CancellationToken.None);
         }
 
-        return JsonSerializer.Serialize(new { operationId, serverId = id, buildId, draftRevision = revision, passed, details }, Json);
+        return JsonSerializer.Serialize(new { operationId, serverId = id, buildId, draftRevision = revision, passed,
+            failureStage, failureCategory, details }, Json);
     }
 
     private Guid? CurrentAccessKeyId => httpContextAccessor.HttpContext?.User.IsInRole(McpBearerAuthenticationHandler.Role) == true
