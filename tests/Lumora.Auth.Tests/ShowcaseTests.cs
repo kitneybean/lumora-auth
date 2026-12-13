@@ -40,16 +40,24 @@ public class ShowcaseTests(LumoraAppFactory app)
         var port = ((IPEndPoint)listener.LocalEndpoint).Port;
         var fake = AnswerStatusAsync(listener, """{"version":{"name":"1.21.1","protocol":767},"players":{"max":20,"online":3},"description":{"text":"§aДобро пожаловать"}}""");
 
+        using var closedListener = new TcpListener(IPAddress.Loopback, 0);
+        closedListener.Start();
+        var testPort = ((IPEndPoint)closedListener.LocalEndpoint).Port;
+        closedListener.Stop();
+
         await using (var scope = app.Services.CreateAsyncScope())
         {
             var db = scope.ServiceProvider.GetRequiredService<LumoraDbContext>();
-            db.Servers.Add(new GameServer { Name = "Showcase Realm", Address = "127.0.0.1", Port = port, Description = "Ванильное выживание" });
+            db.Servers.AddRange(
+                new GameServer { Name = "Showcase Realm", Address = "127.0.0.1", Port = port, Description = "Ванильное выживание" },
+                new GameServer { Name = "Hidden test realm", Address = "127.0.0.1", Port = testPort, IsTestInstance = true });
             await db.SaveChangesAsync();
         }
 
         var html = await app.CreateClient().GetStringAsync("/");
         await fake;
         Assert.Contains("Showcase Realm", html);
+        Assert.DoesNotContain("Hidden test realm", html);
         Assert.Contains("Ванильное выживание", html);
         Assert.Contains("3 / 20", html);
         Assert.Contains($"127.0.0.1:{port}", html);
