@@ -261,8 +261,9 @@ public sealed class BuildService(
             else
                 updated++;
         }
-        await TouchAsync(db, buildId, ct);
+        await TouchAsync(db, buildId, ct, notifyAgents: false);
         await transaction.CommitAsync(ct);
+        _ = agents.PushBuildAsync(buildId);
         logger.LogInformation("Build archive import committed for {BuildId}: added={Added}, updated={Updated}, skipped={Skipped}",
             buildId, added, updated, skipped.Count);
         return new ImportResult(added, updated, skipped, notes, operationId.Value);
@@ -566,13 +567,14 @@ public sealed class BuildService(
         return true;
     }
 
-    private async Task TouchAsync(LumoraDbContext db, Guid buildId, CancellationToken ct)
+    private async Task TouchAsync(LumoraDbContext db, Guid buildId, CancellationToken ct, bool notifyAgents = true)
     {
         await db.SaveChangesAsync(ct);
         var now = time.GetUtcNow();
         await db.Builds.Where(b => b.Id == buildId).ExecuteUpdateAsync(s => s
             .SetProperty(b => b.UpdatedAt, now)
             .SetProperty(b => b.DraftRevision, b => b.DraftRevision + 1), ct);
-        _ = agents.PushBuildAsync(buildId);
+        if (notifyAgents)
+            _ = agents.PushBuildAsync(buildId);
     }
 }
