@@ -9,10 +9,33 @@ command -v gh >/dev/null || { echo "Установите GitHub CLI gh для п
 command -v python3 >/dev/null || { echo "Нужен python3 для чтения release metadata." >&2; exit 1; }
 command -v curl >/dev/null || { echo "Нужен curl." >&2; exit 1; }
 command -v tar >/dev/null || { echo "Нужен tar." >&2; exit 1; }
+command -v stat >/dev/null || { echo "Нужен stat." >&2; exit 1; }
 command -v visudo >/dev/null || { echo "Нужен visudo из пакета sudo." >&2; exit 1; }
 gh attestation verify --help >/dev/null 2>&1 || { echo "Обновите GitHub CLI: требуется поддержка gh attestation verify." >&2; exit 1; }
 [ "$(id -u)" = 0 ] || { echo "Запустите через sudo." >&2; exit 1; }
-[ -x /opt/lumora-agent/lumora-agent ] || { echo "Не найден установленный Linux-агент." >&2; exit 1; }
+SERVICE="${1:-}"
+if [ -z "$SERVICE" ]; then
+  mapfile -t SERVICES < <(systemctl list-units --type=service --state=running --no-legend --plain \
+    | awk '$1 ~ /^lumora-agent(-[a-z0-9-]+)?\.service$/ { print $1 }')
+  [ "${#SERVICES[@]}" -eq 1 ] || {
+    echo "Найдена ${#SERVICES[@]} активных служб Lumora Agent; укажите целевую службу: $0 lumora-agent-name.service" >&2
+    exit 1
+  }
+  SERVICE="${SERVICES[0]}"
+fi
+[[ "$SERVICE" =~ ^lumora-agent(-[a-z0-9-]+)?\.service$ ]] || { echo "Недопустимое имя службы агента." >&2; exit 1; }
+SERVICE_ID="${SERVICE%.service}"
+INSTALL_DIR="/opt/$SERVICE_ID"
+CONFIG_FILE="/etc/$SERVICE_ID/agent.json"
+[ "$(systemctl show -p ActiveState --value "$SERVICE")" = active ] || { echo "Служба $SERVICE не запущена." >&2; exit 1; }
+[ -x "$INSTALL_DIR/lumora-agent" ] && [ -f "$CONFIG_FILE" ] && [ ! -L "$CONFIG_FILE" ] \
+  || { echo "Не найден установленный агент или root-конфигурация для $SERVICE." >&2; exit 1; }
+[[ "$(stat -c '%U' "$CONFIG_FILE")" == root ]] || { echo "Конфигурация агента должна принадлежать root." >&2; exit 1; }
+EXEC_START="$(systemctl show -p ExecStart --value "$SERVICE")"
+[[ "$EXEC_START" == *"$INSTALL_DIR/lumora-agent"* && "$EXEC_START" == *"$CONFIG_FILE"* ]] \
+  || { echo "Команда $SERVICE не совпадает с путём установки агента." >&2; exit 1; }
+SERVICE_USER="$(systemctl show -p User --value "$SERVICE")"
+[[ "$SERVICE_USER" =~ ^[a-z_][a-z0-9_-]*$ ]] || { echo "У службы $SERVICE не задан безопасный пользователь." >&2; exit 1; }
 
 VERSION="$(curl -fsSL --max-time 20 -H 'Accept: application/vnd.github+json' \
   "https://api.github.com/repos/$REPO/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
@@ -48,22 +71,23 @@ install -o root -g root -m 755 "$TMP/payload/lumora-agent-updater" /usr/local/sb
 install -d -o root -g root -m 755 /usr/local/libexec
 install -o root -g root -m 755 "$TMP/payload/lumora-agent-updater-apply" /usr/local/libexec/lumora-agent-updater-apply
 
-printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/lumora-agent-updater\n' lumora > /etc/sudoers.d/lumora-agent-updater
-chmod 440 /etc/sudoers.d/lumora-agent-updater
-visudo -cf /etc/sudoers.d/lumora-agent-updater >/dev/null
-install -d -o root -g root -m 755 /etc/systemd/system/lumora-agent.service.d
-cat > /etc/systemd/system/lumora-agent.service.d/20-updater.conf <<'UNIT'
+SUDOERS_FILE="/etc/sudoers.d/lumora-agent-updater-$SERVICE_ID"
+printf '%s ALL=(root) NOPASSWD: /usr/local/sbin/lumora-agent-updater\n' "$SERVICE_USER" > "$SUDOERS_FILE"
+chmod 440 "$SUDOERS_FILE"
+visudo -cf "$SUDOERS_FILE" >/dev/null
+install -d -o root -g root -m 755 "/etc/systemd/system/$SERVICE.d"
+cat > "/etc/systemd/system/$SERVICE.d/20-updater.conf" <<'UNIT'
 [Service]
 # Permit only the sudoers-allowlisted updater to gain root privileges.
 NoNewPrivileges=false
 UNIT
-cat > /etc/systemd/system/lumora-agent.service.d/30-test-cgroups.conf <<'UNIT'
+cat > "/etc/systemd/system/$SERVICE.d/30-test-cgroups.conf" <<'UNIT'
 [Service]
 # Delegate only the controllers used to constrain isolated test-server processes.
 Delegate=cpu memory pids
 UNIT
 systemctl daemon-reload
-systemctl restart lumora-agent
-systemctl is-active --quiet lumora-agent || { echo "Агент не запустился после настройки updater." >&2; exit 1; }
-/usr/local/sbin/lumora-agent-updater "$VERSION"
-echo "Updater установлен. Запрошено обновление агента до $VERSION; дождитесь его переподключения."
+systemctl restart "$SERVICE"
+systemctl is-active --quiet "$SERVICE" || { echo "Агент не запустился после настройки updater." >&2; exit 1; }
+SUDO_USER="$SERVICE_USER" /usr/local/sbin/lumora-agent-updater "$VERSION" "$SERVICE"
+echo "Updater установлен для $SERVICE. Запрошено обновление до $VERSION; дождитесь переподключения агента."

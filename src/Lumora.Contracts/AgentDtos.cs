@@ -68,7 +68,8 @@ public sealed record AgentMachineDto(
     long MemoryMb,
     long DiskFreeMb,
     long DiskTotalMb,
-    IReadOnlyList<string>? Capabilities = null);
+    IReadOnlyList<string>? Capabilities = null,
+    string? ServiceName = null);
 
 /// <summary>POST /api/agent/register: exchanges a one-time join token for the agent key.</summary>
 public sealed record AgentRegisterRequest(string Token, string? Name, AgentMachineDto Machine);

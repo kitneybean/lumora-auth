@@ -178,6 +178,9 @@ public sealed partial class AgentService(
             return Reject("Версия больше не является последним стабильным релизом. Обновите страницу агентов.");
         if (!connections.IsOnline(agentId))
             return Reject("Агент не в сети.");
+        if (agent.Os?.Contains("linux", StringComparison.OrdinalIgnoreCase) == true
+            && !AgentReleaseService.IsValidServiceName(connections.Session(agentId)?.Machine?.ServiceName))
+            return Reject("Сначала подключите адресный updater для этой systemd-службы агента.");
         var isWindows = agent.Os?.Contains("windows", StringComparison.OrdinalIgnoreCase) == true;
         var isLinux = agent.Os?.Contains("linux", StringComparison.OrdinalIgnoreCase) == true;
         if (!isLinux && !isWindows)

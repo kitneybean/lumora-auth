@@ -22,7 +22,8 @@ namespace Lumora.Auth.Tests;
 [Collection(AppCollection.Name)]
 public class AgentTests(LumoraAppFactory app)
 {
-    private static readonly AgentMachineDto Machine = new("0.1.0", "Linux", "x64", "test-host", 8, 16384, 100_000, 200_000);
+    private static readonly AgentMachineDto Machine = new("0.1.0", "Linux", "x64", "test-host", 8, 16384, 100_000, 200_000,
+        ServiceName: "lumora-agent.service");
 
     private AgentService Agents => app.Services.GetRequiredService<AgentService>();
     private AgentConnectionManager Connections => app.Services.GetRequiredService<AgentConnectionManager>();
@@ -287,6 +288,16 @@ public class AgentTests(LumoraAppFactory app)
         var repository = app.Services.GetRequiredService<IOptions<LumoraOptions>>().Value.AgentRepository;
         app.Services.GetRequiredService<IMemoryCache>().Set(
             "agent-latest-release:" + repository.ToLowerInvariant(), linuxRelease, TimeSpan.FromMinutes(5));
+
+        var (legacyId, legacyKey) = await RegisterAsync("Linux legacy updater test", Machine with { ServiceName = null });
+        await using (var legacyHub = Connect(legacyKey))
+        {
+            await legacyHub.StartAsync();
+            await legacyHub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, Machine with { ServiceName = null });
+            var legacyResult = await Agents.UpdateAgentAsync(legacyId, linuxRelease.Tag, "admin");
+            Assert.False(legacyResult.Ok);
+            Assert.Contains("адресный updater", legacyResult.Error ?? "", StringComparison.OrdinalIgnoreCase);
+        }
 
         var (linuxId, linuxKey) = await RegisterAsync("Linux updater test");
         var requestedVersion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);

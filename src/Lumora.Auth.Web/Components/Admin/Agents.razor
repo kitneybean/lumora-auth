@@ -155,7 +155,11 @@ else
                                 {
                                     @if (IsSupportedUpdatePlatform(a.Os))
                                     {
-                                        @if (IsWindows(a.Os))
+                                        @if (IsLinux(a.Os) && !AgentReleaseService.IsValidServiceName(session?.Machine?.ServiceName))
+                                        {
+                                            <div class="text-body-secondary">Сначала подключите адресный updater ниже. Он определит конкретную systemd-службу этого агента.</div>
+                                        }
+                                        else if (IsWindows(a.Os))
                                         {
                                             <div class="text-body-secondary">Пакет @asset · проверяются SHA-256 и provenance. Для обновления агент должен работать как служба Windows <code>LumoraAgent</code>.</div>
                                         }
@@ -180,10 +184,21 @@ else
                                 }
                                 @if (asset is not null && IsLinux(a.Os))
                                 {
-                                    var bootstrapCommand = $"curl -fsSL {Options.Value.PublicUrl.TrimEnd('/')}/agent/updater-bootstrap.sh | sudo bash";
+                                    var serviceName = AgentReleaseService.IsValidServiceName(session?.Machine?.ServiceName)
+                                        ? session!.Machine!.ServiceName
+                                        : null;
+                                    var manualServiceName = GetBootstrapServiceInput(a.Id);
+                                    var selectedService = AgentReleaseService.IsValidServiceName(manualServiceName) ? manualServiceName : serviceName;
+                                    var serviceArg = selectedService is null ? "" : $" -s -- {selectedService}";
+                                    var bootstrapCommand = $"curl -fsSL {Options.Value.PublicUrl.TrimEnd('/')}/agent/updater-bootstrap.sh | sudo bash{serviceArg}";
                                     <details class="mt-1">
                                         <summary>Одноразово подключить updater</summary>
-                                        <div class="text-body-secondary">Нужно выполнить на этой машине от root. Скрипт проверит подписанный релиз, установит ограниченный helper и перезапустит агент.</div>
+                                        <div class="text-body-secondary">Нужно выполнить на этой машине от root. Скрипт настроит только выбранную службу и перезапустит её; работающие игровые серверы этой службы будут штатно остановлены. Затем скрипт проверит подписанный релиз и установит ограниченный helper.</div>
+                                        @if (serviceName is null)
+                                        {
+                                            <label class="form-label small mt-2" for="bootstrap-service-@a.Id">Имя systemd-службы этого агента (если на машине несколько агентов)</label>
+                                            <input id="bootstrap-service-@a.Id" class="form-control form-control-sm" value="@manualServiceName" @oninput="e => SetBootstrapServiceInput(a.Id, e.Value?.ToString())" placeholder="lumora-agent-test.service" />
+                                        }
                                         <div class="lm-command mt-1"><code>@bootstrapCommand</code><button class="btn btn-sm btn-outline-secondary" data-copy="@bootstrapCommand">Скопировать</button></div>
                                     </details>
                                 }
@@ -274,14 +289,20 @@ else
     private string? testRoleMessage;
     private readonly Dictionary<Guid, string> updateMessages = [];
     private readonly Dictionary<Guid, PendingAgentUpdate> pendingAgentUpdates = [];
+    private readonly Dictionary<Guid, string> bootstrapServiceInputs = [];
     private string? actor;
 
-    private sealed class PendingAgentUpdate(string targetVersion)
+    private sealed class PendingAgentUpdate(string targetVersion, string? serviceName)
     {
         public string TargetVersion { get; } = targetVersion;
+        public string? ServiceName { get; } = serviceName;
         public DateTimeOffset RequestedAt { get; } = DateTimeOffset.UtcNow;
         public bool SawDisconnect { get; set; }
     }
+
+    private string GetBootstrapServiceInput(Guid agentId) => bootstrapServiceInputs.GetValueOrDefault(agentId) ?? "";
+
+    private void SetBootstrapServiceInput(Guid agentId, string? value) => bootstrapServiceInputs[agentId] = value ?? "";
 
     protected override async Task OnInitializedAsync()
     {
@@ -322,12 +343,12 @@ else
         }
         else if (pending.SawDisconnect)
         {
-            updateMessages[agentId] = $"Агент переподключился с версией {version}; запрошенная {pending.TargetVersion} не установлена. Вероятен rollback. {UpdateLogHint(agent, pending.TargetVersion)}";
+            updateMessages[agentId] = $"Агент переподключился с версией {version}; запрошенная {pending.TargetVersion} не установлена. Вероятен rollback. {UpdateLogHint(agent, pending.TargetVersion, pending.ServiceName)}";
             pendingAgentUpdates.Remove(agentId);
         }
         else if (DateTimeOffset.UtcNow - pending.RequestedAt > TimeSpan.FromMinutes(2))
         {
-            updateMessages[agentId] = $"За 2 минуты агент не перешёл на {pending.TargetVersion}; сейчас установлена {version}. {UpdateLogHint(agent, pending.TargetVersion)}";
+            updateMessages[agentId] = $"За 2 минуты агент не перешёл на {pending.TargetVersion}; сейчас установлена {version}. {UpdateLogHint(agent, pending.TargetVersion, pending.ServiceName)}";
             pendingAgentUpdates.Remove(agentId);
         }
     }
@@ -356,12 +377,19 @@ else
         }
     }
 
-    private static string UpdateLogHint(Agent? agent, string version) => IsWindows(agent?.Os)
+    private static string UpdateLogHint(Agent? agent, string version, string? serviceName) => IsWindows(agent?.Os)
         ? $"Журнал Windows-updater: C:\\ProgramData\\LumoraAgent\\update-v{version}.log."
-        : $"Задача: systemctl status {UpdateUnitName(version)}; журнал: journalctl -u {UpdateUnitName(version)}.";
+        : $"Задача: systemctl status {UpdateUnitName(version, serviceName)}; журнал: journalctl -u {UpdateUnitName(version, serviceName)}.";
 
-    private static string UpdateUnitName(string version) =>
-        $"lumora-agent-update-v{version.Replace('.', '-')}.service";
+    private static string UpdateUnitName(string version, string? serviceName)
+    {
+        var suffix = AgentReleaseService.IsValidServiceName(serviceName)
+            ? serviceName!["lumora-agent".Length..^".service".Length].TrimStart('-')
+            : "main";
+        if (suffix.Length == 0)
+            suffix = "main";
+        return $"lumora-agent-update-{suffix}-v{version.Replace('.', '-')}.service";
+    }
 
     private async Task CreateTokenAsync()
     {
@@ -413,7 +441,8 @@ else
             if (result.Ok)
             {
                 var targetVersion = latestRelease.Version.ToString(3);
-                pendingAgentUpdates[a.Id] = new PendingAgentUpdate(targetVersion);
+                var serviceName = Connections.Session(a.Id)?.Machine?.ServiceName;
+                pendingAgentUpdates[a.Id] = new PendingAgentUpdate(targetVersion, serviceName);
                 updateMessages[a.Id] = $"Запрос принят; ожидаю переподключение с версией {targetVersion}.";
                 ReconcileUpdate(a.Id);
             }

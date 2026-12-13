@@ -48,6 +48,16 @@ public sealed class AgentReleaseServiceTests
         Assert.False(AgentReleaseService.IsNewer("unknown", release));
     }
 
+    [Theory]
+    [InlineData("lumora-agent.service", true)]
+    [InlineData("lumora-agent-test.service", true)]
+    [InlineData("minecraft.service", false)]
+    [InlineData("lumora-agent;touch /tmp/pwned.service", false)]
+    [InlineData("../lumora-agent.service", false)]
+    [InlineData(null, false)]
+    public void Bootstrap_accepts_only_validated_lumora_service_names(string? service, bool expected) =>
+        Assert.Equal(expected, AgentReleaseService.IsValidServiceName(service));
+
     private static AgentReleaseInfo Release(params string[] assets) =>
         new(new Version(0, 3, 0), "v0.3.0", null, "https://example.invalid/releases/v0.3.0", false,
             assets.ToHashSet(StringComparer.Ordinal));

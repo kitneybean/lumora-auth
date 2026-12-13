@@ -14,6 +14,10 @@ public sealed class AgentReleaseService(
     private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(10);
     private static readonly Regex RepositoryPattern = new("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", RegexOptions.Compiled);
     private static readonly Regex TagPattern = new("^v?(\\d+)\\.(\\d+)\\.(\\d+)$", RegexOptions.Compiled);
+    private static readonly Regex AgentServiceNamePattern = new("^lumora-agent(?:-[a-z0-9-]+)?\\.service$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
+
+    public static bool IsValidServiceName(string? name) =>
+        !string.IsNullOrWhiteSpace(name) && AgentServiceNamePattern.IsMatch(name);
 
     public async Task<AgentReleaseInfo?> LatestAsync(CancellationToken ct = default)
     {
