@@ -153,6 +153,68 @@ public class AgentTests(LumoraAppFactory app)
     }
 
     [Fact]
+    public async Task Deleting_production_server_removes_panel_record_without_remote_file_deletion()
+    {
+        var (agentId, _) = await RegisterAsync("Production deletion host");
+        var serverId = await CreateManagedServerAsync("Persistent production realm", agentId, 25611);
+
+        var error = await app.Services.GetRequiredService<ServerService>().DeleteAsync(serverId);
+
+        Assert.Null(error);
+        await app.WithDbAsync(async db => Assert.False(await db.Servers.AnyAsync(server => server.Id == serverId)));
+    }
+
+    [Fact]
+    public async Task Deleting_test_copy_waits_for_agent_confirmation_before_removing_record()
+    {
+        var (agentId, key) = await RegisterAsync("Test deletion host");
+        var serverId = await CreateManagedServerAsync("Disposable test realm", agentId, 25612);
+        await app.WithDbAsync(async db =>
+        {
+            var server = await db.Servers.SingleAsync(item => item.Id == serverId);
+            server.IsTestInstance = true;
+        });
+
+        await using var hub = Connect(key);
+        var removeCalled = new TaskCompletionSource<(Guid ServerId, bool DeleteFiles)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.On<Guid, bool, AgentResult>(AgentMethods.RemoveServer, (id, deleteFiles) =>
+        {
+            removeCalled.TrySetResult((id, deleteFiles));
+            return AgentResult.Success;
+        });
+        await hub.StartAsync();
+        await hub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, Machine);
+
+        var error = await app.Services.GetRequiredService<ServerService>().DeleteAsync(serverId);
+
+        Assert.Null(error);
+        Assert.Equal((serverId, true), await removeCalled.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        await app.WithDbAsync(async db => Assert.False(await db.Servers.AnyAsync(server => server.Id == serverId)));
+    }
+
+    [Fact]
+    public async Task Failed_test_copy_cleanup_keeps_panel_record()
+    {
+        var (agentId, key) = await RegisterAsync("Test cleanup failure host");
+        var serverId = await CreateManagedServerAsync("Retained test realm", agentId, 25613);
+        await app.WithDbAsync(async db =>
+        {
+            var server = await db.Servers.SingleAsync(item => item.Id == serverId);
+            server.IsTestInstance = true;
+        });
+
+        await using var hub = Connect(key);
+        hub.On<Guid, bool, AgentResult>(AgentMethods.RemoveServer, (_, _) => AgentResult.Fail("cleanup failed"));
+        await hub.StartAsync();
+        await hub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, Machine);
+
+        var error = await app.Services.GetRequiredService<ServerService>().DeleteAsync(serverId);
+
+        Assert.Contains("Данные мира сохранены", error);
+        await app.WithDbAsync(async db => Assert.True(await db.Servers.AnyAsync(server => server.Id == serverId)));
+    }
+
+    [Fact]
     public async Task Server_manifest_contains_server_files_and_files_are_limited_to_own_builds()
     {
         var (agentId, key) = await RegisterAsync("Node C");
