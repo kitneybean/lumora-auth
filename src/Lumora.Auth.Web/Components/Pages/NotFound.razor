@@ -1,5 +1,12 @@
-﻿@page "/not-found"
-@layout MainLayout
+@page "/not-found"
+@layout AuthLayout
 
-<h3>Not Found</h3>
-<p>Sorry, the content you are looking for does not exist.</p>
+<PageTitle>Страница не найдена — Lumora</PageTitle>
+
+<AuthHeader Icon="alert" Tone="warning" Title="Страница не найдена"
+            Subtitle="Проверьте адрес или вернитесь к серверам Lumora." />
+
+<div class="d-grid gap-2">
+    <a href="/" class="btn btn-primary w-100"><Icon Name="home" Size="18" /> На главную</a>
+    <a href="/#servers" class="btn btn-outline-secondary w-100">Список серверов</a>
+</div>
