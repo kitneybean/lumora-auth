@@ -31,7 +31,7 @@ dotnet run --project tools/Lumora.Auth.Migration -- import --archive D:\secure-b
 
 Import requires no existing users, profiles, active game tokens, or texture rows; it may reuse pre-seeded roles by normalized name. Apply the app's EF migrations before either command. Back up PostgreSQL and the target data directory first, and put the target site in maintenance mode between dry-run and import so users cannot sign up during cutover. Export reads rows from one repeatable-read database snapshot. Import removes newly created texture files on pre-commit failure. If the database connection fails during commit and the outcome is ambiguous, content-addressed texture files are retained so a possibly committed database row is never left without its file.
 
-The archive schema version is tied to the exact latest EF migration. This first version does not upgrade schemas or merge accounts into a populated database. A successful build does not replace a restore rehearsal on an isolated database copy.
+The archive schema version is tied to the exact latest EF migration. Import rejects duplicate or unexpected ZIP entries and accepts only the manifest, account snapshot, and referenced texture files. This first version does not upgrade schemas or merge accounts into a populated database. A successful build does not replace a restore rehearsal on an isolated database copy.
 
 ## Build
 

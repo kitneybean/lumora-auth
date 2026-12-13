@@ -164,10 +164,12 @@ sealed class MigrationArchive(LumoraDbContext db, string dataPath)
             await DecryptFileAsync(archivePath, temp, password);
             await using var input = File.OpenRead(temp);
             using var zip = new ZipArchive(input, ZipArchiveMode.Read);
+            EnsureUniqueEntryNames(zip);
             var manifest = await ReadJsonAsync<ArchiveManifest>(zip, "manifest.json");
             if (manifest.FormatVersion != FormatVersion) throw new InvalidDataException($"Unsupported archive version {manifest.FormatVersion}.");
             var snapshot = await ReadJsonAsync<AccountSnapshot>(zip, "accounts.json");
             ValidateSnapshot(snapshot, manifest);
+            ValidateEntryAllowlist(zip, snapshot);
             var currentSchema = (await db.Database.GetAppliedMigrationsAsync()).Last();
             if (snapshot.SchemaMigration != currentSchema) throw new InvalidDataException($"Archive schema {snapshot.SchemaMigration} does not match target schema {currentSchema}.");
             await ValidateTextureEntriesAsync(zip, snapshot, manifest);
@@ -394,6 +396,26 @@ sealed class MigrationArchive(LumoraDbContext db, string dataPath)
         if (s.Profiles.SelectMany(p => new[] { p.SkinHash, p.CapeHash }).Where(x => x is not null).Any(x => !hashes.Contains(x!)))
             throw new InvalidDataException("Archive is missing a referenced skin or cape.");
         if (manifest.TextureFiles.Count != s.Textures.Count) throw new InvalidDataException("Archive texture manifest has unexpected entries.");
+    }
+
+    private static void EnsureUniqueEntryNames(ZipArchive zip)
+    {
+        var names = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var entry in zip.Entries)
+            if (!names.Add(entry.FullName))
+                throw new InvalidDataException($"Archive contains a duplicate entry: {entry.FullName}.");
+    }
+
+    private static void ValidateEntryAllowlist(ZipArchive zip, AccountSnapshot snapshot)
+    {
+        var expected = new HashSet<string>(StringComparer.Ordinal) { "manifest.json", "accounts.json" };
+        foreach (var texture in snapshot.Textures)
+            expected.Add($"textures/{texture.Hash}.png");
+        foreach (var entry in zip.Entries)
+            if (!expected.Remove(entry.FullName))
+                throw new InvalidDataException($"Archive contains an unexpected entry: {entry.FullName}.");
+        if (expected.Count != 0)
+            throw new InvalidDataException("Archive is missing one or more expected entries.");
     }
 
     private string TempFile()
