@@ -13,6 +13,8 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+      - name: Check agent bootstrap shell syntax
+        run: bash -n src/Lumora.Auth.Web/Agents/updater-bootstrap.sh
       - run: dotnet restore
       - run: dotnet build --no-restore -c Release
       - run: dotnet test --no-build -c Release
