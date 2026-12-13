@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-COMPOSE_PROJECT=lumora-auth
+# Reuse the isolated staging stack and its existing database and /data volumes.
+# The production project name here would create a second, empty staging database.
+COMPOSE_PROJECT=lumora-staging-local
 
 IMAGE="${1:-}"
 if [[ ! "$IMAGE" =~ ^ghcr\.io/kitneybean/lumora-auth@sha256:[0-9a-f]{64}$ ]]; then
@@ -24,6 +26,12 @@ cd "$ROOT"
 STATE_DIR="${LUMORA_DEPLOY_STATE_DIR:-/var/lib/lumora-deploy}"
 mkdir -p "$STATE_DIR"
 export LUMORA_STAGING_IMAGE="$IMAGE"
+for volume in lumora-staging-local_staging-db-data lumora-staging-local_lumora-staging-data; do
+  docker volume inspect "$volume" >/dev/null 2>&1 || {
+    echo "Refusing staging deployment: expected existing volume '$volume' is missing." >&2
+    exit 1
+  }
+done
 docker compose -p "$COMPOSE_PROJECT" --profile staging pull web-staging
 docker compose -p "$COMPOSE_PROJECT" --profile staging up -d --no-build db-staging web-staging
 

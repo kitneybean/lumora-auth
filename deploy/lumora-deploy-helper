@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# Root-owned deployment entry point. The Actions runner can invoke only this
+# fixed helper through sudo; it cannot access the Docker socket directly.
+set -euo pipefail
+
+fail() { echo "lumora-deploy: $*" >&2; exit 1; }
+
+[[ "$(id -u)" == 0 ]] || fail "must run as root"
+[[ $# -eq 6 ]] || fail "expected target, image, operation ID, deploy root, state directory, and Docker config"
+
+TARGET="$1"
+IMAGE="$2"
+OPERATION_ID="$3"
+REQUESTED_ROOT="$4"
+REQUESTED_STATE_DIR="$5"
+DOCKER_CONFIG="$6"
+STATE_DIR="/var/lib/lumora-deploy"
+RUNNER_TEMP="/home/lumora-deploy/actions-runner/_work/_temp"
+
+[[ "$IMAGE" =~ ^ghcr\.io/kitneybean/lumora-auth@sha256:[0-9a-f]{64}$ ]] || fail "invalid immutable image digest"
+[[ "$OPERATION_ID" =~ ^[0-9a-f]{32}$ ]] || fail "invalid operation ID"
+[[ "$REQUESTED_STATE_DIR" == "$STATE_DIR" ]] || fail "state directory is not allowlisted"
+
+case "$TARGET" in
+  staging)
+    EXPECTED_ROOT="/home/lumora-webops/lumora-staging"
+    DEPLOY_SCRIPT="/opt/lumora-auth/deploy/staging.sh"
+    ;;
+  production)
+    EXPECTED_ROOT="/opt/lumora-auth"
+    DEPLOY_SCRIPT="/opt/lumora-auth/deploy/promote.sh"
+    APPROVAL_HASH_FILE="/etc/lumora-deploy/production-approval.sha256"
+    [[ -f "$APPROVAL_HASH_FILE" && ! -L "$APPROVAL_HASH_FILE" ]] || fail "production approval key is not configured"
+    [[ "$(stat -c %u "$APPROVAL_HASH_FILE")" == 0 && "$(stat -c %a "$APPROVAL_HASH_FILE")" == 600 ]] \
+      || fail "production approval hash must be root-owned with mode 600"
+    IFS= read -r -s APPROVAL_TOKEN || fail "production approval key is required on stdin"
+    [[ "$APPROVAL_TOKEN" =~ ^[0-9a-fA-F]{64}$ ]] || fail "invalid production approval key"
+    ACTUAL_APPROVAL_HASH="$(printf '%s' "$APPROVAL_TOKEN" | sha256sum | cut -d ' ' -f 1)"
+    EXPECTED_APPROVAL_HASH="$(cat "$APPROVAL_HASH_FILE")"
+    unset APPROVAL_TOKEN
+    [[ "$ACTUAL_APPROVAL_HASH" == "$EXPECTED_APPROVAL_HASH" ]] || fail "production approval key mismatch"
+    unset ACTUAL_APPROVAL_HASH EXPECTED_APPROVAL_HASH
+    ;;
+  *) fail "target must be staging or production" ;;
+esac
+[[ "$REQUESTED_ROOT" == "$EXPECTED_ROOT" ]] || fail "deploy root is not allowlisted for $TARGET"
+
+[[ "$DOCKER_CONFIG" == "$RUNNER_TEMP"/lumora-docker-config.* ]] || fail "Docker config is outside the runner temp directory"
+[[ -d "$DOCKER_CONFIG" && ! -L "$DOCKER_CONFIG" ]] || fail "Docker config directory is missing or is a symlink"
+[[ "$(realpath -e "$DOCKER_CONFIG")" == "$DOCKER_CONFIG" ]] || fail "Docker config path is not canonical"
+[[ "$(stat -c %U "$DOCKER_CONFIG")" == lumora-deploy ]] || fail "Docker config must belong to lumora-deploy"
+[[ "$(stat -c %a "$DOCKER_CONFIG")" == 700 ]] || fail "Docker config directory permissions must be 700"
+[[ -f "$DOCKER_CONFIG/config.json" && ! -L "$DOCKER_CONFIG/config.json" ]] || fail "Docker login config is missing"
+[[ "$(stat -c %U "$DOCKER_CONFIG/config.json")" == lumora-deploy ]] || fail "Docker login config must belong to lumora-deploy"
+[[ "$(stat -c %a "$DOCKER_CONFIG/config.json")" == 600 ]] || fail "Docker login config permissions must be 600"
+
+SCRIPT_DIR="/opt/lumora-auth/deploy"
+for trusted_file in "$SCRIPT_DIR/staging.sh" "$SCRIPT_DIR/promote.sh" "$SCRIPT_DIR/backup.sh" "$DEPLOY_SCRIPT"; do
+  [[ -f "$trusted_file" && ! -L "$trusted_file" ]] || fail "trusted deployment script is missing: $trusted_file"
+  [[ "$(stat -c %u "$trusted_file")" == 0 ]] || fail "deployment script is not owned by root: $trusted_file"
+  mode="$(stat -c %a "$trusted_file")"
+  (( (8#$mode & 0022) == 0 )) || fail "deployment script is group/world writable: $trusted_file"
+done
+
+[[ -f "$EXPECTED_ROOT/docker-compose.yml" ]] || fail "compose file is missing for $TARGET"
+mkdir -p -m 700 "$STATE_DIR"
+chown root:root "$STATE_DIR"
+
+export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export DOCKER_CONFIG LUMORA_DEPLOY_ROOT="$EXPECTED_ROOT" LUMORA_DEPLOY_STATE_DIR="$STATE_DIR" OPERATION_ID
+exec /bin/bash "$DEPLOY_SCRIPT" "$IMAGE"

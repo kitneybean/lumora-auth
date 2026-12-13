@@ -4,15 +4,15 @@ This workflow builds immutable container candidates and can deploy them to the i
 
 ## Host prerequisites
 
-Prepare a Linux host with Docker Engine and the Compose plugin. Keep this runner dedicated to the Lumora repository: membership in the Docker group grants root-equivalent access to that host. Do not run untrusted pull-request jobs on it.
+Prepare a Linux host with Docker Engine and the Compose plugin. Do not put the runner account in the `docker` group: it grants root-equivalent host access. The workflow uses a root-owned helper through one narrow sudo rule; the helper accepts only an allowlisted target, immutable image digest, operation ID, paths, and runner-owned temporary Docker login config. Never run untrusted pull-request jobs on this runner.
 
-1. Install a repository-scoped GitHub Actions self-hosted runner as a service. Add the custom label `lumora-deploy` and make sure the service account can run `docker compose`.
-2. On the host, copy `.env.example` to `.env`, set unique credentials and `LUMORA_TRUSTED_PROXY` to the exact NPM source IP seen by the app, and protect the file (`chmod 600 .env`). Production values and volumes stay in this existing deploy directory.
-3. Set repository or environment variables `LUMORA_DEPLOY_ROOT` to the absolute directory containing the live `docker-compose.yml`, and `LUMORA_DEPLOY_STATE_DIR` to a persistent directory writable by the runner (for example `/var/lib/lumora-deploy`). Keep backups on a separate disk or off-host as well.
-4. In **Settings → Environments**, create `staging` and `production`. Add a required reviewer to `production`, disable self-review where available, and prevent administrator bypass if the repository plan supports it. Configure the same two variables in both environments.
+1. Review and run `sudo bash deploy/install-deploy-helper.sh` from this repository on the host. It verifies all four existing production/staging volumes before creating the locked `lumora-deploy` account, installing root-owned deploy scripts under `/opt/lumora-auth/deploy`, and permitting that account to invoke only `/usr/local/sbin/lumora-deploy`. Re-run it as root only after reviewing deployment-script changes.
+2. Install a repository-scoped GitHub Actions runner as a service under `/home/lumora-deploy/actions-runner`; add the custom label `lumora-deploy`. Keep it out of the Docker group. The helper runs Docker operations as root after validating fixed paths and arguments.
+3. Set environment variables separately: `staging` uses `LUMORA_DEPLOY_ROOT=/home/lumora-webops/lumora-staging`; `production` uses `LUMORA_DEPLOY_ROOT=/opt/lumora-auth`; both use `LUMORA_DEPLOY_STATE_DIR=/var/lib/lumora-deploy`. The root helper validates these values against its allowlist.
+4. The repository environments must restrict deployments to `main`; `production` must require a reviewer. These settings are already configured: `kitneybean` is the production reviewer. Keep backups on a separate disk or off-host as well.
 5. Make the GHCR image package visible to the repository's `GITHUB_TOKEN` with read access. Configure the panel's GitHub token only for the fixed repository/workflow and minimum required Actions permissions.
 
-The production Compose project is pinned to `lumora-auth`, matching the existing host and its `lumora-auth_db-data` and `lumora-auth_lumora-data` volumes. Keep this project name when updating the live Compose file; changing it creates fresh, empty volumes that make existing servers and files appear missing. Deployment, backup, staging and restore scripts explicitly use `-p lumora-auth`. Never run `docker compose down -v` against production.
+The production Compose project is pinned to `lumora-auth`, matching the existing host and its `lumora-auth_db-data` and `lumora-auth_lumora-data` volumes. Keep this project name when updating the live Compose file; changing it creates fresh, empty volumes that make existing servers and files appear missing. Production deployment, backup, and restore use `-p lumora-auth`; staging uses `-p lumora-staging-local` to preserve its separate existing staging database and `/data` volumes. Never run `docker compose down -v` against either environment.
 
 ## Candidate and staging flow
 

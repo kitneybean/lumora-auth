@@ -36,11 +36,6 @@ jobs:
       LUMORA_DEPLOY_ROOT: ${{ vars.LUMORA_DEPLOY_ROOT }}
       LUMORA_DEPLOY_STATE_DIR: ${{ vars.LUMORA_DEPLOY_STATE_DIR }}
     steps:
-      - name: Checkout deployment scripts
-        uses: actions/checkout@v4
-        with:
-          ref: main
-
       - name: Validate target and immutable image
         env:
           TARGET: ${{ inputs.target }}
@@ -50,24 +45,43 @@ jobs:
           [[ "$TARGET" == staging || "$TARGET" == production ]]
           [[ "$IMAGE" =~ ^ghcr\.io/kitneybean/lumora-auth@sha256:[0-9a-f]{64}$ ]]
           [[ "$OPERATION_ID" =~ ^[0-9a-f]{32}$ ]]
-          [[ -n "$LUMORA_DEPLOY_ROOT" && -d "$LUMORA_DEPLOY_ROOT" ]]
+          [[ -n "$LUMORA_DEPLOY_ROOT" ]]
+          [[ "$LUMORA_DEPLOY_STATE_DIR" == /var/lib/lumora-deploy ]]
           echo "Lumora deployment operation: $OPERATION_ID"
 
       - name: Authenticate Docker to GHCR
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+        run: |
+          set -euo pipefail
+          DOCKER_CONFIG="$(mktemp -d "$RUNNER_TEMP/lumora-docker-config.XXXXXX")"
+          chmod 700 "$DOCKER_CONFIG"
+          echo "LUMORA_DOCKER_CONFIG=$DOCKER_CONFIG" >> "$GITHUB_ENV"
+          echo "$GHCR_TOKEN" | docker --config "$DOCKER_CONFIG" login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          chmod 600 "$DOCKER_CONFIG/config.json"
 
       - name: Deploy isolated staging candidate
         if: inputs.target == 'staging'
         env:
+          TARGET: ${{ inputs.target }}
           IMAGE: ${{ inputs.image_digest }}
           OPERATION_ID: ${{ inputs.operation_id }}
-        run: bash deploy/staging.sh "$IMAGE"
+        run: sudo -n /usr/local/sbin/lumora-deploy "$TARGET" "$IMAGE" "$OPERATION_ID" "$LUMORA_DEPLOY_ROOT" "$LUMORA_DEPLOY_STATE_DIR" "$LUMORA_DOCKER_CONFIG"
 
       - name: Back up and promote staged image
         if: inputs.target == 'production'
         env:
+          TARGET: ${{ inputs.target }}
           IMAGE: ${{ inputs.image_digest }}
           OPERATION_ID: ${{ inputs.operation_id }}
-        run: bash deploy/promote.sh "$IMAGE"
+          LUMORA_PRODUCTION_DEPLOY_KEY: ${{ secrets.LUMORA_PRODUCTION_DEPLOY_KEY }}
+        run: printf '%s\n' "$LUMORA_PRODUCTION_DEPLOY_KEY" | sudo -n /usr/local/sbin/lumora-deploy "$TARGET" "$IMAGE" "$OPERATION_ID" "$LUMORA_DEPLOY_ROOT" "$LUMORA_DEPLOY_STATE_DIR" "$LUMORA_DOCKER_CONFIG"
+
+      - name: Clear temporary GHCR credentials
+        if: always()
+        run: |
+          if [[ -n "${LUMORA_DOCKER_CONFIG:-}" && "$LUMORA_DOCKER_CONFIG" == "$RUNNER_TEMP"/lumora-docker-config.* ]]; then
+            docker --config "$LUMORA_DOCKER_CONFIG" logout ghcr.io >/dev/null 2>&1 || true
+            rm -f "$LUMORA_DOCKER_CONFIG/config.json"
+            rmdir "$LUMORA_DOCKER_CONFIG" 2>/dev/null || true
+          fi
