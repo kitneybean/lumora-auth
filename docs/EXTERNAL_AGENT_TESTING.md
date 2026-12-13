@@ -6,12 +6,13 @@ Use the MCP endpoint `https://mc.4ntares.ru/mcp`. An administrator creates a sep
 
 ## Allowed operations
 
-An MCP key exposes only four tools:
+An MCP key exposes only five tools:
 
 - `list_servers`: inspect server names, builds, test flags, connectivity, and runtime state.
 - `diagnose_server`: inspect one server's safe status and revision details.
 - `get_diagnostics`: read the sanitized app, database, agent, and test-run snapshot.
-- `run_test_server_startup`: install the assigned build's current **draft** revision on an isolated test instance, start it, wait for readiness, stop it, and save the result. It never publishes a revision. The check can take up to 32 minutes.
+- `run_test_server_startup`: queue installation of the assigned build's current **draft** revision on an isolated test instance, then start it, wait for readiness, stop it, and save the result. It returns an operation ID immediately and never publishes a revision. The background check can take up to 32 minutes.
+- `get_test_server_startup_status`: poll the operation ID for its current stage or final result; only safe categories are returned, never server logs.
 
 The last tool accepts only a server with `IsTestInstance=true`, an assigned build and agent, and an online agent. Create a test copy from **Admin → Servers** first, add only approved player names to its whitelist, and explicitly accept the Minecraft EULA in the panel if required. The startup check can replace files on that isolated instance; keep no important world there.
 

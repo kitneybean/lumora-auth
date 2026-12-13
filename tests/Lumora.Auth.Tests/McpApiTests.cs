@@ -5,12 +5,15 @@ using System.Text.Json;
 using Lumora.Auth.Core.Entities;
 using Lumora.Auth.Tests.Infrastructure;
 using Lumora.Auth.Web.Admin;
+using Lumora.Auth.Web.Agents;
 using Lumora.Auth.Web.Builds;
 using Lumora.Auth.Web.Mcp;
 using Lumora.Contracts;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.AspNetCore.Http.Connections;
+using Microsoft.AspNetCore.SignalR.Client;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
@@ -166,5 +169,112 @@ public sealed class McpApiTests(LumoraAppFactory app)
         Assert.NotEqual(true, result.IsError);
         var text = Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text;
         Assert.Contains("Only an isolated test server", text);
+    }
+
+    [Fact]
+    public async Task Startup_check_returns_an_operation_id_while_agent_install_is_still_running()
+    {
+        var (joinToken, _) = await app.Services.GetRequiredService<AgentService>().CreateJoinTokenAsync("MCP async test agent", "test-admin");
+        var machine = new AgentMachineDto("0.2.2", "Linux", "x64", "mcp-test-host", 4, 8192, 20000, 40000,
+            Capabilities: ["operation-ids-v1"]);
+        var registered = (await app.Services.GetRequiredService<AgentService>()
+            .RegisterAsync(new AgentRegisterRequest(joinToken, null, machine), null))!;
+        var buildId = await app.Services.GetRequiredService<BuildService>()
+            .CreateAsync("MCP async startup test", "1.21.1", LoaderType.Vanilla, null);
+        var serverId = Guid.NewGuid();
+        await app.WithDbAsync(async db =>
+        {
+            db.Servers.Add(new GameServer
+            {
+                Id = serverId,
+                Name = "MCP isolated startup test",
+                Address = "mcp-test.example.test",
+                Port = 25630,
+                IsEnabled = true,
+                IsTestInstance = true,
+                GameBuildId = buildId,
+                AgentId = registered.AgentId,
+            });
+            await db.SaveChangesAsync();
+        });
+
+        await using var hub = new HubConnectionBuilder()
+            .WithUrl(new Uri(app.Server.BaseAddress, AgentEndpoints.HubPath), options =>
+            {
+                options.Transports = HttpTransportType.LongPolling;
+                options.HttpMessageHandlerFactory = _ => app.Server.CreateHandler();
+                options.AccessTokenProvider = () => Task.FromResult<string?>(registered.Key);
+            })
+            .Build();
+        var installRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.On<Guid, Guid, AgentResult>(AgentMethods.InstallWithOperation, (_, _) =>
+        {
+            installRequested.TrySetResult();
+            return AgentResult.Success;
+        });
+        await hub.StartAsync();
+        await hub.InvokeAsync<IReadOnlyList<ManagedServerConfigDto>>(AgentHubMethods.Hello, machine);
+
+        var (keySummary, secret) = await app.Services.GetRequiredService<McpAccessKeyService>()
+            .CreateAsync("async startup integration test", "test-admin");
+        var (pollKeySummary, pollSecret) = await app.Services.GetRequiredService<McpAccessKeyService>()
+            .CreateAsync("async startup poll integration test", "test-admin");
+        try
+        {
+            using var http = app.CreateClient();
+            var transport = new HttpClientTransport(new HttpClientTransportOptions
+            {
+                Endpoint = new Uri(http.BaseAddress!, "/mcp"),
+                AdditionalHeaders = new Dictionary<string, string> { ["Authorization"] = $"Bearer {secret}" },
+            }, http, NullLoggerFactory.Instance, ownsHttpClient: false);
+            await using var client = await McpClient.CreateAsync(transport);
+
+            using var pollHttp = app.CreateClient();
+            var pollTransport = new HttpClientTransport(new HttpClientTransportOptions
+            {
+                Endpoint = new Uri(pollHttp.BaseAddress!, "/mcp"),
+                AdditionalHeaders = new Dictionary<string, string> { ["Authorization"] = $"Bearer {pollSecret}" },
+            }, pollHttp, NullLoggerFactory.Instance, ownsHttpClient: false);
+            await using var pollClient = await McpClient.CreateAsync(pollTransport);
+
+            var result = await client.CallToolAsync("run_test_server_startup",
+                new Dictionary<string, object?> { ["serverId"] = serverId.ToString() });
+            Assert.NotEqual(true, result.IsError);
+            var response = JsonDocument.Parse(Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text);
+            Assert.True(response.RootElement.GetProperty("accepted").GetBoolean());
+            var operationId = response.RootElement.GetProperty("status").GetProperty("operationId").GetGuid();
+
+            await installRequested.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var statusResult = await pollClient.CallToolAsync("get_test_server_startup_status",
+                new Dictionary<string, object?> { ["operationId"] = operationId.ToString() });
+            var status = JsonDocument.Parse(Assert.IsType<TextContentBlock>(Assert.Single(statusResult.Content)).Text);
+            Assert.Equal("running", status.RootElement.GetProperty("state").GetString());
+            Assert.Equal("install", status.RootElement.GetProperty("stage").GetString());
+
+            Assert.True(await app.Services.GetRequiredService<McpAccessKeyService>().RevokeAsync(keySummary.Id));
+            await AssertEventuallyAsync(async () =>
+            {
+                var polled = await pollClient.CallToolAsync("get_test_server_startup_status",
+                    new Dictionary<string, object?> { ["operationId"] = operationId.ToString() });
+                using var parsed = JsonDocument.Parse(Assert.IsType<TextContentBlock>(Assert.Single(polled.Content)).Text);
+                return parsed.RootElement.GetProperty("state").GetString() == "failed";
+            });
+        }
+        finally
+        {
+            await app.Services.GetRequiredService<McpAccessKeyService>().RevokeAsync(keySummary.Id);
+            await app.Services.GetRequiredService<McpAccessKeyService>().RevokeAsync(pollKeySummary.Id);
+        }
+    }
+
+    private static async Task AssertEventuallyAsync(Func<Task<bool>> condition)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (!timeout.IsCancellationRequested)
+        {
+            if (await condition()) return;
+            await Task.Delay(50);
+        }
+        Assert.Fail("The expected asynchronous operation state was not reached.");
     }
 }

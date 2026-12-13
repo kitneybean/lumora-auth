@@ -18,10 +18,11 @@ Do not paste the key into a chat, repository, project instruction, or URL. If it
 - `list_servers`: server/build/revision overview, test-instance flag, agent connectivity, and live state. It omits network addresses and ports.
 - `diagnose_server(serverId)`: selected server's agent connectivity/revocation/freshness, installed revision, live status and test-instance status. It omits agent names/hostnames, network addresses, player names/whitelists and raw errors.
 - `get_diagnostics`: sanitized app/database/agent/server health snapshot, recent test outcomes, and safe failure categories.
-- `run_test_server_startup(serverId)`: only for an isolated test server; installs the current draft if needed, starts Minecraft until ready, stops it, and stores the result. It can run for up to 32 minutes.
+- `run_test_server_startup(serverId)`: queues a check for an isolated test server and returns an `operationId` immediately. It installs the current draft if needed, starts Minecraft until ready, stops it, and stores the result. The background check is bounded to 32 minutes.
+- `get_test_server_startup_status(operationId)`: returns queued/running/completed state, current stage, and safe failure category without console logs. Completed test history also appears in `get_diagnostics`.
 
 Bearer keys are limited to the MCP route and the tools listed above: they cannot publish or roll back builds, change configuration, execute shell commands, read arbitrary files, issue Minecraft console commands, access accounts/skins, or use other admin APIs. Test servers retain their configured player whitelist. Startup check commands are attributed to the key name/ID in the audit log; key creation and revocation are also audited. Startup failures return a fixed error category, never the raw agent or exception message.
 
 ## Deployment
 
-Apply the `McpAccessKeys` EF migration when deploying this feature, then deploy the normal web application update. Keep `/mcp` behind HTTPS. Use `dotnet build Lumora.Auth.slnx --no-restore` to compile the application. Verify a new key, a revoked key, an expired key, and a non-MCP endpoint against an isolated deployment before external use.
+Apply the `McpAccessKeys` EF migration when deploying this feature, then deploy the normal web application update. Keep `/mcp` behind HTTPS. Use `dotnet build Lumora.Auth.slnx --no-restore` to compile the application. Verify a new key, a revoked key, an expired key, the asynchronous test status flow, and a non-MCP endpoint against an isolated deployment before external use. Active status is held in memory for up to 200 recent jobs; persistent completed outcomes remain in diagnostics after a restart.
