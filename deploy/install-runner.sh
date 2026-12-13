@@ -17,13 +17,13 @@ RUNNER_SHA256=f0838d46be1acab720e7d01fdb60ff7b3b5b6c763c3de9d045aadfcbbb4a1599
 RUNNER_URL="https://github.com/actions/runner/releases/download/v${RUNNER_VERSION}/actions-runner-linux-x64-${RUNNER_VERSION}.tar.gz"
 UNIT="/etc/systemd/system/actions.runner.kitneybean-lumora-auth.${RUNNER_NAME}.service"
 
-IFS= read -r REGISTRATION_TOKEN || fail "runner registration token is required on stdin"
-REGISTRATION_TOKEN="${REGISTRATION_TOKEN%$'\r'}"
-[[ "$REGISTRATION_TOKEN" =~ ^[A-Za-z0-9_-]+$ ]] || fail "invalid runner registration token format"
 [[ -d "$RUNNER_DIR" && ! -L "$RUNNER_DIR" ]] || fail "runner directory is missing or symlinked"
 [[ "$(stat -c %U "$RUNNER_DIR")" == "$RUNNER_USER" ]] || fail "runner directory must belong to $RUNNER_USER"
 
 if [[ ! -f "$RUNNER_DIR/.runner" ]]; then
+  IFS= read -r REGISTRATION_TOKEN || fail "runner registration token is required on stdin"
+  REGISTRATION_TOKEN="${REGISTRATION_TOKEN%$'\r'}"
+  [[ "$REGISTRATION_TOKEN" =~ ^[A-Za-z0-9_-]+$ ]] || fail "invalid runner registration token format"
   archive="$(mktemp /tmp/actions-runner.XXXXXX.tar.gz)"
   trap 'rm -f "$archive"; unset REGISTRATION_TOKEN' EXIT
   curl --fail --location --silent --show-error --retry 3 --connect-timeout 15 --max-time 600 "$RUNNER_URL" -o "$archive"
@@ -40,8 +40,8 @@ else
 fi
 
 if [[ ! -f "$UNIT" ]]; then
-  "$RUNNER_DIR/svc.sh" install "$RUNNER_USER"
+  (cd "$RUNNER_DIR" && ./svc.sh install "$RUNNER_USER")
 fi
-"$RUNNER_DIR/svc.sh" start
+(cd "$RUNNER_DIR" && ./svc.sh start)
 systemctl is-active --quiet "$(basename "$UNIT")" || fail "runner service did not become active"
 echo "Installed repository-scoped GitHub Actions runner ($RUNNER_NAME)."
