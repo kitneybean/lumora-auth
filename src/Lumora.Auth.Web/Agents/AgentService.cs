@@ -14,6 +14,7 @@ namespace Lumora.Auth.Web.Agents;
 public sealed partial class AgentService(
     IDbContextFactory<LumoraDbContext> dbFactory,
     AgentConnectionManager connections,
+    TestInstallCoordinator testInstalls,
     AgentReleaseService releases,
     IOptions<LumoraOptions> options,
     AuditService audit,
@@ -249,7 +250,7 @@ public sealed partial class AgentService(
 
         var servers = await db.Servers.AsNoTracking().Include(s => s.GameBuild)
             .Where(s => s.AgentId == agentId).ToListAsync(ct);
-        connections.SetServers(agentId, servers.Select(s => s.Id));
+        connections.SetServers(agentId, servers.Select(s => s.Id), servers.Where(s => s.IsTestInstance).Select(s => s.Id));
         return servers.Select(ConfigOf).ToList();
     }
 
@@ -339,8 +340,12 @@ public sealed partial class AgentService(
             await PushConfigAsync(id, null, ct);
     }
 
-    private async Task RefreshOwnershipAsync(LumoraDbContext db, Guid agentId, CancellationToken ct) =>
-        connections.SetServers(agentId, await db.Servers.Where(s => s.AgentId == agentId).Select(s => s.Id).ToListAsync(ct));
+    private async Task RefreshOwnershipAsync(LumoraDbContext db, Guid agentId, CancellationToken ct)
+    {
+        var servers = await db.Servers.Where(s => s.AgentId == agentId)
+            .Select(s => new { s.Id, s.IsTestInstance }).ToListAsync(ct);
+        connections.SetServers(agentId, servers.Select(s => s.Id), servers.Where(s => s.IsTestInstance).Select(s => s.Id));
+    }
 
     private async Task SafeInvokeAsync(Guid agentId, string method, object?[] args, CancellationToken ct)
     {
@@ -364,31 +369,69 @@ public sealed partial class AgentService(
     {
         operationId ??= Guid.NewGuid();
         using var operationScope = logger.BeginScope(new Dictionary<string, object> { ["OperationId"] = operationId.Value });
-        var (agentId, name) = await AgentOfAsync(serverId, ct);
+        var (agentId, name, isTestInstance, storedHostname) = await AgentOfAsync(serverId, ct);
         AgentResult result;
         if (agentId is null)
             result = AgentResult.Fail("Сервер не привязан к агенту.");
         else
         {
+            string? installHost = null;
+            var installLockAcquired = false;
+            result = AgentResult.Fail("Команду не удалось отправить агенту.");
             try
             {
-                var supportsOperationIds = connections.Session(agentId.Value)?.Machine?.Capabilities?.Contains("operation-ids-v1", StringComparer.Ordinal) == true;
-                var operationMethod = supportsOperationIds ? method switch
+                var agentSession = connections.Session(agentId.Value);
+                var supportsOperationIds = agentSession?.Machine?.Capabilities?.Contains("operation-ids-v1", StringComparer.Ordinal) == true;
+                var shouldInvoke = true;
+                if (method == AgentMethods.Install && isTestInstance)
                 {
-                    AgentMethods.Install => AgentMethods.InstallWithOperation,
-                    AgentMethods.Start => AgentMethods.StartWithOperation,
-                    AgentMethods.Stop => AgentMethods.StopWithOperation,
-                    AgentMethods.Restart => AgentMethods.RestartWithOperation,
-                    AgentMethods.Kill => AgentMethods.KillWithOperation,
-                    _ => null,
-                } : null;
-                var commandArgs = operationMethod is null ? args : new object?[] { args[0], operationId.Value };
-                result = await connections.InvokeAsync<AgentResult>(agentId.Value, operationMethod ?? method, commandArgs, timeout, ct);
+                    installHost = agentSession?.Machine?.Hostname ?? storedHostname;
+                    if (!supportsOperationIds)
+                    {
+                        result = AgentResult.Fail("Перед установкой тестового сервера обновите агент до версии с поддержкой operation IDs.");
+                        shouldInvoke = false;
+                    }
+                    else if (string.IsNullOrWhiteSpace(installHost))
+                    {
+                        result = AgentResult.Fail("Не удалось определить общий хост агента; установка тестового сервера запрещена.");
+                        shouldInvoke = false;
+                    }
+                    else if (connections.HasTestInstallInProgressOnHost(installHost)
+                        || !testInstalls.TryAcquire(installHost, operationId.Value))
+                    {
+                        result = AgentResult.Fail("На этом хосте уже устанавливается другой тестовый сервер. Дождитесь завершения установки.");
+                        shouldInvoke = false;
+                    }
+                    else
+                        installLockAcquired = true;
+                }
+
+                if (shouldInvoke)
+                {
+                    var operationMethod = supportsOperationIds ? method switch
+                    {
+                        AgentMethods.Install => AgentMethods.InstallWithOperation,
+                        AgentMethods.Start => AgentMethods.StartWithOperation,
+                        AgentMethods.Stop => AgentMethods.StopWithOperation,
+                        AgentMethods.Restart => AgentMethods.RestartWithOperation,
+                        AgentMethods.Kill => AgentMethods.KillWithOperation,
+                        _ => null,
+                    } : null;
+                    var commandArgs = operationMethod is null ? args : new object?[] { args[0], operationId.Value };
+                    result = await connections.InvokeAsync<AgentResult>(agentId.Value, operationMethod ?? method, commandArgs, timeout, ct);
+                }
             }
             catch (Exception e) when (e is AgentOfflineException or OperationCanceledException or HubException or IOException)
             {
                 result = AgentResult.Fail(e is OperationCanceledException ? "Агент не ответил вовремя." : e is AgentOfflineException ? e.Message : "Агент не смог выполнить команду: " + e.Message);
             }
+            finally
+            {
+                if (installLockAcquired && installHost is not null && !result.Ok)
+                    testInstalls.Release(installHost, operationId.Value);
+            }
+            if (installLockAcquired && installHost is not null)
+                _ = WatchTestInstallAsync(installHost, serverId, agentId.Value, operationId.Value);
         }
         result = result with { OperationId = operationId };
         logger.LogInformation("Server command {Method} completed for {ServerId}; accepted={Accepted}; operation={OperationId}",
@@ -401,7 +444,7 @@ public sealed partial class AgentService(
     /// <summary>Asks the agent for data (files, backups, console); no journal entry.</summary>
     public async Task<T?> QueryAsync<T>(Guid serverId, string method, object?[] args, CancellationToken ct = default)
     {
-        var (agentId, _) = await AgentOfAsync(serverId, ct);
+        var (agentId, _, _, _) = await AgentOfAsync(serverId, ct);
         if (agentId is null)
             return default;
         try
@@ -415,11 +458,37 @@ public sealed partial class AgentService(
         }
     }
 
-    private async Task<(Guid? AgentId, string Name)> AgentOfAsync(Guid serverId, CancellationToken ct)
+    private async Task<(Guid? AgentId, string Name, bool IsTestInstance, string? Hostname)> AgentOfAsync(Guid serverId, CancellationToken ct)
     {
         await using var db = await dbFactory.CreateDbContextAsync(ct);
-        var s = await db.Servers.AsNoTracking().Where(x => x.Id == serverId).Select(x => new { x.AgentId, x.Name }).FirstOrDefaultAsync(ct);
-        return (s?.AgentId, s?.Name ?? serverId.ToString());
+        var s = await db.Servers.AsNoTracking().Where(x => x.Id == serverId)
+            .Select(x => new { x.AgentId, x.Name, x.IsTestInstance, Hostname = x.Agent == null ? null : x.Agent.Hostname })
+            .FirstOrDefaultAsync(ct);
+        return (s?.AgentId, s?.Name ?? serverId.ToString(), s?.IsTestInstance ?? false, s?.Hostname);
+    }
+
+    private async Task WatchTestInstallAsync(string hostname, Guid serverId, Guid agentId, Guid operationId)
+    {
+        var acceptedAt = time.GetUtcNow();
+        try
+        {
+            while (time.GetUtcNow() - acceptedAt < TimeSpan.FromHours(6))
+            {
+                var status = connections.Status(serverId, agentId);
+                var events = status?.RecentOperations ?? [];
+                if (events.Any(e => e.OperationId == operationId && e.Operation == "install"
+                    && e.Outcome is "completed" or "failed" or "cancelled"))
+                    return;
+                if (status is null && time.GetUtcNow() - acceptedAt > TimeSpan.FromMinutes(2))
+                    return;
+                await Task.Delay(TimeSpan.FromSeconds(1));
+            }
+            logger.LogWarning("Test install lock for host {Hostname} operation {OperationId} expired after six hours", hostname, operationId);
+        }
+        finally
+        {
+            testInstalls.Release(hostname, operationId);
+        }
     }
 
     // ---------- Parsing helpers (also used to validate admin input) ----------

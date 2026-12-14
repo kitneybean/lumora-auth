@@ -100,6 +100,60 @@ public class AgentTests(LumoraAppFactory app)
     }
 
     [Fact]
+    public async Task Test_installs_are_serialized_across_agents_on_the_same_host()
+    {
+        var hostname = "shared-test-host-" + Guid.NewGuid().ToString("N");
+        var machine = Machine with { Hostname = hostname, Capabilities = ["operation-ids-v1"] };
+        var (firstAgentId, firstKey) = await RegisterAsync("Test host A", machine);
+        var (secondAgentId, secondKey) = await RegisterAsync("Test host B", machine);
+        var firstServerId = await CreateManagedServerAsync("Test server A", firstAgentId, 25631);
+        var secondServerId = await CreateManagedServerAsync("Test server B", secondAgentId, 25632);
+        await app.WithDbAsync(async db =>
+        {
+            await db.Servers.Where(server => server.Id == firstServerId || server.Id == secondServerId)
+                .ExecuteUpdateAsync(update => update.SetProperty(server => server.IsTestInstance, true));
+        });
+
+        var firstInstallInvoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondInstallInvoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var firstHub = Connect(firstKey);
+        await using var secondHub = Connect(secondKey);
+        firstHub.On<Guid, Guid, AgentResult>(AgentMethods.InstallWithOperation, (_, _) =>
+        {
+            firstInstallInvoked.TrySetResult();
+            return AgentResult.Success;
+        });
+        secondHub.On<Guid, Guid, AgentResult>(AgentMethods.InstallWithOperation, (_, _) =>
+        {
+            secondInstallInvoked.TrySetResult();
+            return AgentResult.Success;
+        });
+        await firstHub.StartAsync();
+        await secondHub.StartAsync();
+        await firstHub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, machine);
+        await secondHub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, machine);
+
+        Guid? installOperationId = null;
+        try
+        {
+            var first = await Agents.CommandAsync(firstServerId, AgentMethods.Install, [firstServerId], "admin");
+            Assert.True(first.Ok, first.Error);
+            installOperationId = first.OperationId;
+            await firstInstallInvoked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            var second = await Agents.CommandAsync(secondServerId, AgentMethods.Install, [secondServerId], "admin");
+            Assert.False(second.Ok);
+            Assert.Contains("устанавливается другой тестовый сервер", second.Error, StringComparison.OrdinalIgnoreCase);
+            Assert.False(secondInstallInvoked.Task.IsCompleted);
+        }
+        finally
+        {
+            if (installOperationId is { } operationId)
+                app.Services.GetRequiredService<TestInstallCoordinator>().Release(hostname, operationId);
+        }
+    }
+
+    [Fact]
     public async Task Revoking_agent_keeps_its_servers_assigned_for_recovery()
     {
         var (agentId, _) = await RegisterAsync("Node with servers");

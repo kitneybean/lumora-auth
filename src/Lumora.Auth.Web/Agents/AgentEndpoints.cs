@@ -24,6 +24,7 @@ public static class AgentEndpoints
         services.AddAuthentication()
             .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, AgentAuthenticationHandler>(AgentAuthenticationHandler.SchemeName, null);
         services.AddSingleton<AgentConnectionManager>();
+        services.AddSingleton<TestInstallCoordinator>();
         services.AddSingleton<AgentService>();
         services.AddSingleton<AgentReleaseService>();
         services.AddHttpClient(nameof(AgentReleaseService), client =>

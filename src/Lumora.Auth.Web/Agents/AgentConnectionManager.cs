@@ -22,6 +22,7 @@ public sealed class AgentConnectionManager(IHubContext<AgentHub> hub, ILogger<Ag
         public double CpuPercent { get; set; }
         public long MemoryUsedMb { get; set; }
         public HashSet<Guid> ServerIds { get; set; } = [];
+        public HashSet<Guid> TestServerIds { get; set; } = [];
     }
 
     private sealed class ServerLive
@@ -79,10 +80,27 @@ public sealed class AgentConnectionManager(IHubContext<AgentHub> hub, ILogger<Ag
 
     public AgentSession? Session(Guid agentId) => _agents.GetValueOrDefault(agentId);
 
-    public void SetServers(Guid agentId, IEnumerable<Guid> serverIds)
+    public void SetServers(Guid agentId, IEnumerable<Guid> serverIds, IEnumerable<Guid>? testServerIds = null)
     {
         if (_agents.TryGetValue(agentId, out var s))
+        {
             s.ServerIds = serverIds.ToHashSet();
+            s.TestServerIds = (testServerIds ?? []).ToHashSet();
+        }
+    }
+
+    /// <summary>True when a live agent on this host is already installing an isolated test server.</summary>
+    public bool HasTestInstallInProgressOnHost(string hostname)
+    {
+        foreach (var (agentId, session) in _agents)
+        {
+            if (!string.Equals(session.Machine?.Hostname?.Trim(), hostname.Trim(), StringComparison.OrdinalIgnoreCase))
+                continue;
+            foreach (var serverId in session.TestServerIds)
+                if (Status(serverId, agentId)?.State == ManagedServerState.Installing)
+                    return true;
+        }
+        return false;
     }
 
     public bool Owns(Guid agentId, Guid serverId) =>
