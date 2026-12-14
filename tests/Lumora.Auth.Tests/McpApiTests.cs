@@ -221,6 +221,148 @@ public sealed class McpApiTests(LumoraAppFactory app)
     }
 
     [Fact]
+    public async Task Official_mcp_client_can_read_sanitized_logs_from_test_server_only()
+    {
+        const string privatePlayer = "McpPrivatePlayer";
+        const string privateHostname = "mcp-read-host.example.invalid";
+        const string privateIp = "203.0.113.77";
+        const string privateIpv6 = "2001:db8::1";
+        const string privateEmail = "mcp-reader@example.invalid";
+        const string privateSecret = "mcp-private-secret-value";
+        const string privateBearer = "lmc_abcdefghijklmnopqrstuvwxyz0123456789";
+        var (joinToken, _) = await app.Services.GetRequiredService<AgentService>()
+            .CreateJoinTokenAsync("MCP test-file agent", "test-admin");
+        var machine = new AgentMachineDto("0.2.2", "Linux", "x64", privateHostname, 4, 8192, 20000, 40000,
+            Capabilities: ["operation-ids-v1"]);
+        var registered = (await app.Services.GetRequiredService<AgentService>()
+            .RegisterAsync(new AgentRegisterRequest(joinToken, null, machine), null))!;
+        var buildId = await app.Services.GetRequiredService<BuildService>()
+            .CreateAsync("MCP test-file build", "1.21.1", LoaderType.Vanilla, null);
+        var testServerId = Guid.NewGuid();
+        var productionServerId = Guid.NewGuid();
+        await app.WithDbAsync(async db =>
+        {
+            db.Servers.AddRange(
+                new GameServer
+                {
+                    Id = testServerId,
+                    Name = "MCP test-file isolated server",
+                    Address = "127.0.0.1",
+                    Port = 25641,
+                    IsEnabled = true,
+                    IsTestInstance = true,
+                    TestWhitelistJson = JsonSerializer.Serialize(new[] { new { id = Guid.NewGuid(), name = privatePlayer } }),
+                    GameBuildId = buildId,
+                    AgentId = registered.AgentId,
+                },
+                new GameServer
+                {
+                    Id = productionServerId,
+                    Name = "MCP test-file production server",
+                    Address = "127.0.0.1",
+                    Port = 25642,
+                    IsEnabled = true,
+                    IsTestInstance = false,
+                    GameBuildId = buildId,
+                    AgentId = registered.AgentId,
+                });
+            await db.SaveChangesAsync();
+        });
+
+        const string log = """
+            [12:00:00] [Server thread/ERROR]: Failed to load config for McpPrivatePlayer at 203.0.113.77 and 2001:db8::1 on mcp-read-host.example.invalid; email mcp-reader@example.invalid token=mcp-private-secret-value Authorization: Bearer lmc_abcdefghijklmnopqrstuvwxyz0123456789
+                at net.example.ModLoader.load(ModLoader.java:42)
+            [12:00:01] [Server thread/INFO]: <McpPrivatePlayer> private chat message
+            [12:00:02] [Server thread/INFO]: McpPrivatePlayer joined the game
+            """;
+        await using var hub = new HubConnectionBuilder()
+            .WithUrl(new Uri(app.Server.BaseAddress, AgentEndpoints.HubPath), options =>
+            {
+                options.Transports = HttpTransportType.LongPolling;
+                options.HttpMessageHandlerFactory = _ => app.Server.CreateHandler();
+                options.AccessTokenProvider = () => Task.FromResult<string?>(registered.Key);
+            })
+            .Build();
+        hub.On<Guid, string, ServerFileContentDto>(AgentMethods.ReadFile, (_, path) =>
+            new ServerFileContentDto(path is "logs/latest.log" or "server.properties" or "eula.txt", null, path,
+                path switch
+                {
+                    "logs/latest.log" => log,
+                    "server.properties" => "max-players=20\nserver-port=25641\nrcon.password=secret-property-value\nmotd=private server name\n",
+                    "eula.txt" => "# secret from untrusted file\neula=true\nprivate-value=do-not-return\n",
+                    _ => null,
+                }, true));
+        await hub.StartAsync();
+        await hub.InvokeAsync<IReadOnlyList<ManagedServerConfigDto>>(AgentHubMethods.Hello, machine);
+
+        var (_, secret) = await app.Services.GetRequiredService<McpAccessKeyService>()
+            .CreateAsync("test-file reader", "test-admin");
+        using var http = app.CreateClient();
+        var transport = new HttpClientTransport(new HttpClientTransportOptions
+        {
+            Endpoint = new Uri(http.BaseAddress!, "/mcp"),
+            AdditionalHeaders = new Dictionary<string, string> { ["Authorization"] = $"Bearer {secret}" },
+        }, http, NullLoggerFactory.Instance, ownsHttpClient: false);
+        await using var client = await McpClient.CreateAsync(transport);
+
+        var result = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "logs/latest.log",
+        });
+        Assert.NotEqual(true, result.IsError);
+        var output = Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text;
+        Assert.Contains("Failed to load config", output, StringComparison.Ordinal);
+        Assert.Contains("net.example.ModLoader.load", output, StringComparison.Ordinal);
+        Assert.DoesNotContain(privatePlayer, output, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(privateHostname, output, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(privateIp, output, StringComparison.Ordinal);
+        Assert.DoesNotContain(privateIpv6, output, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(privateEmail, output, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(privateSecret, output, StringComparison.Ordinal);
+        Assert.DoesNotContain(privateBearer, output, StringComparison.Ordinal);
+        Assert.DoesNotContain("private chat message", output, StringComparison.Ordinal);
+
+        var propertiesResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "server.properties",
+        });
+        var propertiesOutput = Assert.IsType<TextContentBlock>(Assert.Single(propertiesResult.Content)).Text;
+        Assert.Contains("max-players=20", propertiesOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("server-port", propertiesOutput, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("secret-property-value", propertiesOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("private server name", propertiesOutput, StringComparison.Ordinal);
+
+        var eulaResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "eula.txt",
+        });
+        var eulaOutput = Assert.IsType<TextContentBlock>(Assert.Single(eulaResult.Content)).Text;
+        Assert.Contains("eula=true", eulaOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-value", eulaOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("secret from untrusted file", eulaOutput, StringComparison.Ordinal);
+
+        var productionResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = productionServerId.ToString(),
+            ["path"] = "logs/latest.log",
+        });
+        Assert.NotEqual(true, productionResult.IsError);
+        var productionOutput = Assert.IsType<TextContentBlock>(Assert.Single(productionResult.Content)).Text;
+        Assert.Contains("Only isolated test servers can be read", productionOutput, StringComparison.Ordinal);
+
+        var sensitivePathResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "whitelist.json",
+        });
+        Assert.NotEqual(true, sensitivePathResult.IsError);
+        Assert.Contains("Only server.properties", Assert.IsType<TextContentBlock>(Assert.Single(sensitivePathResult.Content)).Text, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Startup_check_returns_an_operation_id_while_agent_install_is_still_running()
     {
         var (joinToken, _) = await app.Services.GetRequiredService<AgentService>().CreateJoinTokenAsync("MCP async test agent", "test-admin");

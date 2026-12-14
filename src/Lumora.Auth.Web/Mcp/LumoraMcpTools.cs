@@ -6,6 +6,7 @@ using Lumora.Auth.Data;
 using Lumora.Auth.Web.Admin;
 using Lumora.Auth.Web.Agents;
 using Lumora.Auth.Web.Builds;
+using Lumora.Auth.Web.Security;
 using Lumora.Contracts;
 using Microsoft.EntityFrameworkCore;
 using ModelContextProtocol.Server;
@@ -23,6 +24,7 @@ public sealed class LumoraMcpTools(
     Lumora.Auth.Web.Admin.DiagnosticsExportService diagnostics,
     McpAccessKeyService accessKeys,
     McpTestRunCoordinator testRuns,
+    AuditService audit,
     IHttpContextAccessor httpContextAccessor)
 {
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
@@ -68,6 +70,37 @@ public sealed class LumoraMcpTools(
             Agent = agent is null ? null : new { agent.IsRevoked, agent.LastSeenAt, Online = connections.IsOnline(server.AgentId!.Value) },
             Status = SafeStatus(connections.Status(server.Id, server.AgentId))
         }, Json);
+    }
+
+    [McpServerTool, Description("Reads a sanitized diagnostic text file from an isolated test server only. Allowed files are server.properties, eula.txt, logs/latest.log, and a crash report text file. Player activity, whitelist names, hostnames, IPs, emails, UUIDs, and secret-like values are removed; output is capped at 12 KiB. Read-only and audited.")]
+    public async Task<string> ReadTestServerFile(string serverId, string path, CancellationToken cancellationToken = default)
+    {
+        if (!Guid.TryParse(serverId, out var id)) return "serverId must be a GUID.";
+        if (!McpTestFileSanitizer.TryNormalizePath(path, out var safePath, out var kind))
+            return "Only server.properties, eula.txt, logs/latest.log, or a crash-reports/*.txt file can be read.";
+
+        var server = (await servers.ListAsync(cancellationToken)).FirstOrDefault(item => item.Id == id);
+        if (server is not { IsTestInstance: true, AgentId: not null })
+        {
+            audit.Log("mcp.test-server.file-read", false, null, Actor, null, $"server {id}; file {safePath}; rejected non-test server");
+            return "Only isolated test servers can be read.";
+        }
+        if (!connections.IsOnline(server.AgentId.Value))
+        {
+            audit.Log("mcp.test-server.file-read", false, null, Actor, null, $"server {id}; file {safePath}; agent offline");
+            return "The test server's agent is offline.";
+        }
+
+        var file = await agents.QueryAsync<ServerFileContentDto>(id, AgentMethods.ReadFile, [id, safePath], cancellationToken);
+        if (file is not { Ok: true, Content: { } content })
+        {
+            audit.Log("mcp.test-server.file-read", false, null, Actor, null, $"server {id}; file {safePath}; unavailable");
+            return JsonSerializer.Serialize(new { ok = false, serverId = id, path = safePath, reason = "file_unavailable_or_not_readable" }, Json);
+        }
+
+        var sanitized = McpTestFileSanitizer.Sanitize(kind, content, server.TestWhitelistJson, server.Agent?.Hostname);
+        audit.Log("mcp.test-server.file-read", true, null, Actor, null, $"server {id}; file {safePath}");
+        return JsonSerializer.Serialize(new { ok = true, serverId = id, path = safePath, content = sanitized }, Json);
     }
 
     [McpServerTool, Description("Returns a sanitized operational snapshot: application/database health, agent versions, server states, recent test outcomes with safe failure stages/categories, audit timeline, and recent agent operation lifecycle events. Agent events contain only timestamp, fixed operation category, outcome, and operationId; excludes player data, IPs, hostnames, console/chat, raw errors, and audit details.")]
