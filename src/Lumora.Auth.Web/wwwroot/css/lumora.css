@@ -490,7 +490,7 @@ hr { border-color: var(--lm-border); opacity: 1; }
 .lm-eula { padding: .75rem 1rem .75rem 2.5rem; border: 1px solid rgba(242, 184, 75, .35); background: rgba(242, 184, 75, .07); border-radius: var(--lm-radius-sm); }
 .progress { --bs-progress-bg: var(--lm-sunken); --bs-progress-bar-bg: var(--lm-accent); }
 
-/* Winter festival: generated pixel-art decor with lightweight falling snow. */
+/* Winter festival: generated photorealistic cutouts with lightweight falling snow. */
 .lm-seasonal .lm-topbar {
     background: linear-gradient(180deg, rgba(18, 42, 37, .98), rgba(13, 22, 24, .97));
     backdrop-filter: blur(10px);
@@ -500,8 +500,8 @@ hr { border-color: var(--lm-border); opacity: 1; }
 .lm-seasonal { position: relative; }
 .lm-winter-atmosphere { position: fixed; inset: 0; z-index: 1; overflow: hidden; pointer-events: none; }
 .lm-seasonal .lm-main, .lm-seasonal .lm-footer { position: relative; z-index: 2; }
-.lm-winter-garland-wrap { position: absolute; top: 58px; left: 0; right: 0; height: clamp(110px, 14vw, 190px); z-index: 19; overflow: hidden; pointer-events: none; }
-.lm-winter-garland { display: block; width: 100%; height: 100%; object-fit: fill; image-rendering: pixelated; filter: drop-shadow(0 8px 12px rgba(0, 0, 0, .64)); }
+.lm-winter-garland-wrap { position: absolute; top: 58px; left: 0; right: 0; height: clamp(92px, 11vw, 158px); z-index: 19; overflow: hidden; pointer-events: none; }
+.lm-winter-garland { display: block; width: 100%; height: 100%; object-fit: cover; object-position: center 54%; filter: drop-shadow(0 8px 14px rgba(0, 0, 0, .48)); }
 .lm-winter-snow { position: absolute; inset: -100% -2% 0; background-repeat: repeat; will-change: transform; }
 .lm-winter-snow-back {
     opacity: .5;
@@ -517,7 +517,7 @@ hr { border-color: var(--lm-border); opacity: 1; }
 }
 @keyframes lm-snow-fall { to { transform: translate3d(0, 50%, 0); } }
 .lm-seasonal .lm-hero { background: radial-gradient(ellipse at 83% 76%, rgba(28, 92, 66, .26), transparent 34%), linear-gradient(145deg, rgba(35, 68, 54, .13), transparent 56%); }
-.lm-winter-tree { position: absolute; right: clamp(1.5rem, 7vw, 7rem); bottom: .25rem; z-index: 1; width: clamp(230px, 26vw, 350px); height: auto; opacity: 1; filter: drop-shadow(0 10px 28px rgba(0, 0, 0, .66)); pointer-events: none; }
+.lm-winter-tree { position: absolute; right: clamp(1.5rem, 7vw, 7rem); bottom: .25rem; z-index: 1; width: clamp(260px, 30vw, 440px); height: auto; opacity: 1; filter: drop-shadow(0 10px 28px rgba(0, 0, 0, .62)); pointer-events: none; }
 .lm-seasonal .lm-hero .container-xl { position: relative; z-index: 2; }
 .lm-seasonal .lm-hero .lm-hero-text { text-shadow: 0 1px 18px rgba(5, 9, 14, .75); }
 .lm-seasonal .lm-hero .lm-lead { color: #e1e7ef; }
@@ -542,8 +542,9 @@ hr { border-color: var(--lm-border); opacity: 1; }
     border-color: rgba(215, 184, 106, .3);
 }
 @media (max-width: 767.98px) {
-    .lm-winter-garland-wrap { top: 58px; height: 92px; }
-    .lm-winter-tree { right: .25rem; bottom: .2rem; width: 176px; opacity: .92; }
+    .lm-winter-garland-wrap { top: 58px; height: 82px; }
+    .lm-winter-garland { object-position: center 51%; }
+    .lm-winter-tree { right: .25rem; bottom: .2rem; width: clamp(158px, 44vw, 210px); opacity: .96; }
     .lm-winter-snow-front { opacity: .42; }
 }
 @media (prefers-reduced-motion: reduce) {
