@@ -37,7 +37,7 @@ public sealed class LumoraMcpTools(
         }
     }
 
-    [McpServerTool, Description("Lists managed servers with ids, build, test status, agent connectivity, and current runtime status. Read-only.")]
+    [McpServerTool, Description("Lists managed servers with ids, build, test status, agent connectivity, and runtime status. Omits network endpoints, agent ids, player names, and raw errors. Read-only.")]
     public async Task<string> ListServers(CancellationToken cancellationToken = default)
     {
         var items = await servers.ListAsync(cancellationToken);
@@ -45,7 +45,7 @@ public sealed class LumoraMcpTools(
         {
             server.Id, server.Name, server.IsEnabled, server.IsTestInstance,
             server.GameBuildId, Build = server.GameBuild?.Name, DraftRevision = server.GameBuild?.DraftRevision,
-            PublishedRevision = server.GameBuild?.Revision, server.AgentId,
+            PublishedRevision = server.GameBuild?.Revision,
             AgentOnline = server.AgentId is { } agentId && connections.IsOnline(agentId),
             Status = SafeStatus(connections.Status(server.Id, server.AgentId))
         }), Json);

@@ -106,6 +106,55 @@ public sealed class McpApiTests(LumoraAppFactory app)
     }
 
     [Fact]
+    public async Task Mcp_server_list_hides_agent_ids_and_network_endpoints()
+    {
+        const string privateHostname = "mcp-private-host.example.invalid";
+        const string privateAddress = "192.0.2.44";
+        const int privatePort = 25678;
+        var (joinToken, _) = await app.Services.GetRequiredService<AgentService>()
+            .CreateJoinTokenAsync("MCP privacy test agent", "test-admin");
+        var machine = new AgentMachineDto("0.2.2", "Linux", "x64", privateHostname, 4, 8192, 20000, 40000);
+        var agent = (await app.Services.GetRequiredService<AgentService>()
+            .RegisterAsync(new AgentRegisterRequest(joinToken, null, machine), null))!;
+        var buildId = await app.Services.GetRequiredService<BuildService>()
+            .CreateAsync("MCP privacy test build", "1.21.1", LoaderType.Vanilla, null);
+        var serverId = Guid.NewGuid();
+        await app.WithDbAsync(async db =>
+        {
+            db.Servers.Add(new GameServer
+            {
+                Id = serverId,
+                Name = "MCP privacy test server",
+                Address = privateAddress,
+                Port = privatePort,
+                IsEnabled = true,
+                GameBuildId = buildId,
+                AgentId = agent.AgentId,
+            });
+            await db.SaveChangesAsync();
+        });
+
+        var (_, secret) = await app.Services.GetRequiredService<McpAccessKeyService>()
+            .CreateAsync("server list privacy test", "test-admin");
+        using var http = app.CreateClient();
+        var transport = new HttpClientTransport(new HttpClientTransportOptions
+        {
+            Endpoint = new Uri(http.BaseAddress!, "/mcp"),
+            AdditionalHeaders = new Dictionary<string, string> { ["Authorization"] = $"Bearer {secret}" },
+        }, http, NullLoggerFactory.Instance, ownsHttpClient: false);
+        await using var client = await McpClient.CreateAsync(transport);
+
+        var result = await client.CallToolAsync("list_servers", new Dictionary<string, object?>());
+        Assert.NotEqual(true, result.IsError);
+        var output = Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text;
+        Assert.Contains(serverId.ToString(), output, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(agent.AgentId.ToString(), output, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(privateHostname, output, StringComparison.Ordinal);
+        Assert.DoesNotContain(privateAddress, output, StringComparison.Ordinal);
+        Assert.DoesNotContain(privatePort.ToString(), output, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task Diagnostics_snapshot_keeps_operation_id_but_excludes_private_audit_data()
     {
         var operationId = Guid.NewGuid();
