@@ -1,0 +1,86 @@
+/* Public showcase only. Keep the launcher's graphite and emerald identity. */
+:where(body:not(.lm-seasonal)) .lm-hero {
+    min-height: clamp(23rem, 44vw, 36rem);
+}
+:where(body:not(.lm-seasonal)) .lm-hero-text {
+    max-width: 36rem;
+    padding-block: clamp(.75rem, 3vw, 2.5rem);
+}
+:where(body:not(.lm-seasonal)) .lm-hero .lm-scrim-hero {
+    background: linear-gradient(90deg, #101418 2%, rgba(16,20,24,.96) 37%,
+        rgba(16,20,24,.73) 56%, rgba(16,20,24,.12) 85%);
+}
+:where(body:not(.lm-seasonal)) .lm-hero .lm-eyebrow {
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: none;
+    font-size: .8125rem;
+    font-weight: 650;
+    letter-spacing: .065em;
+}
+.lm-hero h1 {
+    margin-block: .5rem 1rem !important;
+    font-size: clamp(2.85rem, 7vw, 5.4rem);
+    line-height: .98;
+    letter-spacing: -.048em;
+    overflow-wrap: anywhere;
+}
+.lm-hero .lead {
+    max-width: 35ch;
+    color: var(--lm-winter-copy, #d8e1dd);
+    line-height: 1.55;
+    font-size: clamp(1rem, 1.45vw, 1.2rem);
+    font-weight: 450;
+}
+.lm-home-actions, .lm-hero-stats {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .65rem 1.1rem;
+}
+.lm-home-actions .btn { min-height: 44px; white-space: normal; }
+.lm-hero-stats { color: var(--lm-winter-copy, #d8e1dd); font-size: .88rem; font-variant-numeric: tabular-nums; }
+.lm-section { padding-block: clamp(2.3rem, 5vw, 4.3rem) 0; scroll-margin-top: 5.5rem; }
+.lm-section-title h2, .lm-guide-heading h2, .lm-download h2 {
+    font-size: clamp(1.65rem, 3vw, 2.35rem);
+    line-height: 1.14;
+    letter-spacing: -.033em;
+}
+.lm-server-row { box-shadow: none; }
+.lm-server-row .card-body > .flex-grow-1 { min-width: 0; }
+.lm-server-row h3, .lm-server-row .small span { overflow-wrap: anywhere; }
+.lm-copy { white-space: normal; max-width: 100%; min-height: 44px; }
+.lm-copy > span { min-width: 0; overflow-wrap: anywhere; }
+.lm-empty { color: var(--lm-text-2); }
+.lm-empty strong { color: var(--lm-text); }
+.lm-guide-layout {
+    border-block: 1px solid var(--lm-border);
+    padding-block: clamp(1.5rem, 3vw, 3rem);
+    display: grid;
+    grid-template-columns: minmax(12rem, .8fr) minmax(0, 1.6fr);
+    gap: clamp(1.25rem, 5vw, 4.5rem);
+}
+.lm-guide-heading p, .lm-guide-list p { margin: .5rem 0; color: var(--lm-text-2); max-width: 51ch; }
+.lm-guide-list { margin: 0; padding-left: 2.2rem; list-style-type: decimal-leading-zero; }
+.lm-guide-list > li { padding: 1rem 0 1rem .65rem; border-bottom: 1px solid var(--lm-border); }
+.lm-guide-list > li:first-child { padding-top: 0; }
+.lm-guide-list > li:last-child { padding-bottom: 0; border: 0; }
+.lm-guide-list > li::marker { color: var(--lm-accent); font: 600 .9rem ui-monospace, monospace; }
+.lm-guide-list h3 { font-size: 1.16rem; letter-spacing: -.015em; }
+.lm-guide-list a { display: inline-flex; align-items: center; min-height: 32px; text-decoration: underline; text-underline-offset: .2em; }
+.lm-download .card-body { padding: clamp(1.25rem, 3vw, 2.4rem); }
+.lm-download a { min-height: 44px; }
+@media (max-width: 767.98px) {
+    .lm-guide-layout { grid-template-columns: 1fr; }
+    :where(body:not(.lm-seasonal)) .lm-hero .lm-scrim-hero { background: linear-gradient(90deg, rgba(13,17,20,.96), rgba(13,17,20,.89) 65%, rgba(13,17,20,.77)); }
+    :where(body:not(.lm-seasonal)) .lm-hero-text { max-width: 32rem; }
+    .lm-guide-list a { min-height: 44px; }
+}
+@media (max-width: 479.98px) {
+    :where(body:not(.lm-seasonal)) .lm-hero { min-height: 0; }
+    .lm-home-actions { align-items: stretch; flex-direction: column; }
+    .lm-hero .lead { max-width: 29ch; }
+    .lm-server-row .card-body { padding: .95rem; gap: .75rem !important; }
+    .lm-server-icon { width: 40px; height: 40px; border-radius: var(--lm-radius-sm); }
+}

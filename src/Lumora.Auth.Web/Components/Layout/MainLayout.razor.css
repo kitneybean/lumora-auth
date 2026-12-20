@@ -1,0 +1,5 @@
+/* Navigation targets keep the same hierarchy for keyboard and touch. */
+.lm-topnav ::deep a { display: inline-flex; align-items: center; min-height: 44px; }
+.lm-mobile-toggle { min-width: 44px; min-height: 44px; }
+.lm-footer .container-xl > div:last-child { flex-wrap: wrap; }
+.lm-footer a { display: inline-flex; min-height: 44px; align-items: center; }
