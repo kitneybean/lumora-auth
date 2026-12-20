@@ -1,5 +1,19 @@
 // Small site behaviours without inline handlers (the Content-Security-Policy forbids them).
 (() => {
+    function setNav(open) {
+        const nav = document.getElementById("lm-topnav");
+        const button = document.querySelector("[data-nav-toggle]");
+        if (!nav || !button) return;
+        nav.classList.toggle("open", open);
+        button.setAttribute("aria-expanded", String(open));
+    }
+
+    document.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape" || !document.getElementById("lm-topnav")?.classList.contains("open")) return;
+        setNav(false);
+        document.querySelector("[data-nav-toggle]")?.focus();
+    });
+
     document.addEventListener("click", (e) => {
         const target = e.target;
         if (!(target instanceof Element)) return;
@@ -14,11 +28,13 @@
 
         // Mobile menu: the burger opens it, picking an item closes it.
         if (target.closest("[data-nav-toggle]")) {
-            document.getElementById("lm-topnav")?.classList.toggle("open");
+            const open = !document.getElementById("lm-topnav")?.classList.contains("open");
+            setNav(open);
+            if (open && e.detail === 0) document.querySelector("#lm-topnav a")?.focus();
             return;
         }
         if (target.closest("[data-nav-close] a")) {
-            document.getElementById("lm-topnav")?.classList.remove("open");
+            setNav(false);
         }
 
         // Copy buttons: <button data-copy="text">.

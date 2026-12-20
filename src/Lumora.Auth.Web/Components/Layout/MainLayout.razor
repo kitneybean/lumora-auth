@@ -10,7 +10,7 @@
             <img src="favicon.svg" alt="" width="28" height="28" />
             <span>@Settings.Current.ServerName</span>
         </a>
-        <nav class="lm-topnav" id="lm-topnav" data-nav-close>
+        <nav aria-label="Основная навигация" class="lm-topnav" id="lm-topnav" data-nav-close>
             <NavLink href="/" Match="NavLinkMatch.All">Главная</NavLink>
             <a href="/#servers">Серверы</a>
             <a href="/#start">Как начать</a>
@@ -19,7 +19,7 @@
         <div class="lm-top-actions">
             <UserMenu />
         </div>
-        <button type="button" class="lm-iconbtn lm-mobile-toggle" data-nav-toggle aria-controls="lm-topnav" aria-label="Меню">
+        <button type="button" class="lm-iconbtn lm-mobile-toggle" data-nav-toggle aria-controls="lm-topnav" aria-expanded="false" aria-label="Меню">
             <Icon Name="menu" />
         </button>
     </div>

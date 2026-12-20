@@ -7,7 +7,7 @@
 
 <PageTitle>@name — Minecraft-сервер</PageTitle>
 
-<section class="lm-space-wrap lm-hero">
+<section class="lm-space-wrap lm-hero" aria-labelledby="lm-home-name">
     <img class="lm-space" src="@Assets["images/space/hero.png"]" alt="" aria-hidden="true" draggable="false" />
     <div class="lm-scrim lm-scrim-hero"></div>
     @if (Settings.Current.WinterAccentEnabled)
@@ -17,9 +17,9 @@
     <div class="container-xl py-5">
         <div class="lm-hero-text">
             <span class="lm-eyebrow">Minecraft с модами</span>
-            <h1 class="mt-3 mb-3">@name</h1>
-            <p class="lead mb-4">Моды и подключение к серверу @name настроены в лаунчере. Создай аккаунт, установи клиент и запускай игру одной кнопкой.</p>
-            <div class="d-flex flex-wrap gap-2">
+            <h1 id="lm-home-name" class="mt-3 mb-3">@name</h1>
+            <p class="lead mb-4">Выбери сервер и скачай лаунчер. Он установит файлы выбранной сборки. Для входа понадобится аккаунт @name.</p>
+            <div class="lm-home-actions">
                 <a class="btn btn-lg btn-primary" href="#download" data-os-download>
                     <span data-os-label>Скачать лаунчер</span>
                 </a>
@@ -37,7 +37,7 @@
                 var players = servers.Where(s => s.Status.IsOnline).Sum(s => s.Status.Players);
                 var anyOnline = servers.Any(s => s.Status.IsOnline);
                 <div class="lm-hero-stats mt-4">
-                    <span><span class="lm-dot @(anyOnline ? "online" : "")"></span> @players @Plural(players, "игрок", "игрока", "игроков") онлайн</span>
+                    <span><span class="lm-dot @(anyOnline ? "online" : "")"></span> @(anyOnline ? $"{players} {Plural(players, "игрок", "игрока", "игроков")} онлайн" : "Нет доступных серверов")</span>
                     <span>@servers.Count @Plural(servers.Count, "сервер", "сервера", "серверов")</span>
                 </div>
             }
@@ -50,7 +50,7 @@
         <div class="lm-section-title">
             <div>
                 <h2>Серверы</h2>
-                <p>Статус обновляется раз в полминуты.</p>
+                <p>Найди свою сборку и скопируй адрес сервера.</p>
             </div>
         </div>
         @if (servers is null)
@@ -76,7 +76,7 @@
         }
         else if (servers.Count == 0)
         {
-            <div class="lm-empty">Серверы скоро появятся.</div>
+            <div class="lm-empty"><strong>Список серверов пока пуст.</strong> Когда появится сервер, здесь будут его адрес и версия игры.</div>
         }
         else
         {
@@ -84,7 +84,7 @@
                 @foreach (var s in servers)
                 {
                     <div class="col-lg-6">
-                        <div class="card h-100 lm-card-hover">
+                        <article class="card h-100 lm-server-row">
                             <div class="card-body d-flex gap-3">
                                 @if (s.HasIcon)
                                 {
@@ -114,12 +114,12 @@
                                     <div class="d-flex flex-wrap align-items-center gap-3 small text-body-secondary">
                                         @if (s.Status.IsOnline)
                                         {
-                                            <span><Icon Name="players" Size="16" /> @s.Status.Players / @s.Status.MaxPlayers</span>
-                                            <span><Icon Name="signal" Size="16" /> @s.Status.PingMs мс</span>
+                                            <span>Игроки: @s.Status.Players / @s.Status.MaxPlayers</span>
+                                            <span>Пинг: @s.Status.PingMs мс</span>
                                         }
                                         @if (s.BuildName is not null)
                                         {
-                                            <span><Icon Name="package" Size="16" /> @s.BuildName</span>
+                                            <span>Сборка: @s.BuildName</span>
                                         }
                                         <button type="button" class="lm-copy ms-auto" data-copy="@s.Address" title="Скопировать адрес" aria-label="Скопировать адрес @s.Address">
                                             <span>@s.Address</span> <Icon Name="copy" Size="16" />
@@ -127,7 +127,7 @@
                                     </div>
                                 </div>
                             </div>
-                        </div>
+                        </article>
                     </div>
                 }
             </div>
@@ -137,54 +137,47 @@
 
 <section class="lm-section" id="start">
     <div class="container-xl">
-        <div class="lm-section-title"><div><h2>Как начать</h2><p>Три шага — и ты на сервере.</p></div></div>
-        <div class="row g-4">
-            <div class="col-md-4">
-                <div class="lm-step">
-                    <div class="lm-step-num">1</div>
-                    <h3 class="h5">Создай аккаунт</h3>
-                    <p class="text-body-secondary mb-2">Ник станет именем персонажа в игре, пароль нужен для входа в лаунчер.</p>
-                    <a href="Account/Register">Регистрация →</a>
-                </div>
+        <div class="lm-guide-layout">
+            <div class="lm-guide-heading">
+                <h2>Как начать</h2>
+                <p>От регистрации до первого запуска игры.</p>
             </div>
-            <div class="col-md-4">
-                <div class="lm-step">
-                    <div class="lm-step-num">2</div>
-                    <h3 class="h5">Скачай лаунчер</h3>
-                    <p class="text-body-secondary mb-2">Он установит совместимые Java и Minecraft, нужный загрузчик и файлы выбранной сборки.</p>
-                    <a href="#download">Скачать →</a>
-                </div>
-            </div>
-            <div class="col-md-4">
-                <div class="lm-step">
-                    <div class="lm-step-num">3</div>
-                    <h3 class="h5">Нажми «Играть»</h3>
-                    <p class="text-body-secondary mb-2">Лаунчер обновит сборку и сразу подключит к серверу. Скин загружается в кабинете.</p>
-                    <a href="Account/Manage/Skin">Мой скин →</a>
-                </div>
-            </div>
+            <ol class="lm-guide-list">
+                <li>
+                    <div><h3>Создай аккаунт</h3><p>Ник станет именем персонажа. Тот же аккаунт нужен для входа в лаунчер.</p>
+                        <a href="Account/Register">Открыть регистрацию</a></div>
+                </li>
+                <li>
+                    <div><h3>Установи лаунчер</h3><p>Выбери файл для своей операционной системы и войди в аккаунт.</p>
+                        <a href="#download">Перейти к загрузкам</a></div>
+                </li>
+                <li>
+                    <div><h3>Выбери сервер и нажми «Играть»</h3><p>Лаунчер подготовит файлы сборки. Изменить внешний вид персонажа можно в кабинете.</p>
+                        <a href="Account/Manage/Skin">Настроить скин</a></div>
+                </li>
+            </ol>
         </div>
     </div>
 </section>
 
-<section class="lm-section" id="download">
+<section class="lm-section" id="download" aria-labelledby="lm-download-heading">
     <div class="container-xl">
         <div class="card lm-download">
             <div class="card-body d-flex flex-wrap gap-4 align-items-center">
                 <img src="icon-192.png" alt="" width="72" height="72" class="lm-download-logo" />
                 <div class="flex-grow-1">
-                    <h2 class="h3 mb-1">Лаунчер @name</h2>
+                    <h2 id="lm-download-heading" class="h3 mb-1">Лаунчер @name</h2>
                     @if (release is not null)
                     {
-                        <p class="text-body-secondary mb-0">Версия @release.Version от @release.PublishedAt.ToLocalTime().ToString("d MMMM yyyy", Ru). Лаунчер сообщит о новой версии и предложит установить её.</p>
+                        <p class="text-body-secondary mb-0">Версия @release.Version · @release.PublishedAt.ToLocalTime().ToString("d MMMM yyyy", Ru)</p>
                     }
                     else if (releaseLoaded)
                     {
-                        <p class="text-body-secondary mb-0">Для Windows, Linux и macOS.</p>
+                        <p class="text-body-secondary mb-0">Файлы выпуска не отобразились. Проверь список релизов или вернись позже.</p>
                     }
                     else
                     {
-                        <p class="text-body-secondary mb-0">Проверяем последнюю версию…</p>
+                        <p class="text-body-secondary mb-0">Загружаем список выпусков…</p>
                     }
                 </div>
                 <div class="d-flex flex-wrap gap-2">
