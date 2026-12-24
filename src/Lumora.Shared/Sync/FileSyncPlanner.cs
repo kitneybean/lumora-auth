@@ -1,4 +1,5 @@
 using Lumora.Contracts;
+using System.IO;
 
 namespace Lumora.Shared.Sync;
 
@@ -43,6 +44,7 @@ public static class FileSyncPlanner
         Func<string, string?> localSha1,
         IEnumerable<string> strictFolderContents)
     {
+        ValidateManifestFilePaths(files);
         var downloads = new List<BuildFileDto>();
         var deletions = new HashSet<string>(PathComparer);
         var wanted = new HashSet<string>(PathComparer);
@@ -74,5 +76,27 @@ public static class FileSyncPlanner
         }
 
         return new SyncPlan(downloads, deletions.Order(PathComparer).ToList());
+    }
+
+    private static void ValidateManifestFilePaths(IReadOnlyList<BuildFileDto> files)
+    {
+        var paths = new HashSet<string>(PathComparer);
+        foreach (var file in files)
+        {
+            var canonical = file.Path.Replace('\\', '/').TrimEnd('/');
+            if (!paths.Add(canonical))
+                throw new InvalidDataException($"Manifest contains duplicate or case-colliding file path '{file.Path}'.");
+        }
+
+        foreach (var path in paths)
+        {
+            var segments = path.Split('/');
+            for (var index = 1; index < segments.Length; index++)
+            {
+                var parent = string.Join("/", segments.Take(index));
+                if (paths.Contains(parent))
+                    throw new InvalidDataException($"Manifest file path '{parent}' conflicts with child file '{path}'.");
+            }
+        }
     }
 }
