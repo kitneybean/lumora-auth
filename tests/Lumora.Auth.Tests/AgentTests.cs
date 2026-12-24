@@ -368,6 +368,22 @@ public class AgentTests(LumoraAppFactory app)
         Assert.True(linuxResult.Ok, linuxResult.Error);
         Assert.Equal(linuxRelease.Tag, await requestedVersion.Task.WaitAsync(TimeSpan.FromSeconds(5)));
 
+        var ubuntuMachine = Machine with { Os = "Ubuntu 24.04.3 LTS" };
+        var (ubuntuId, ubuntuKey) = await RegisterAsync("Ubuntu updater test", ubuntuMachine);
+        var ubuntuRequestedVersion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var ubuntuHub = Connect(ubuntuKey);
+        ubuntuHub.On<string, AgentResult>(AgentMethods.UpdateAgent, tag =>
+        {
+            ubuntuRequestedVersion.TrySetResult(tag);
+            return AgentResult.Success;
+        });
+        await ubuntuHub.StartAsync();
+        await ubuntuHub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, ubuntuMachine);
+
+        var ubuntuResult = await Agents.UpdateAgentAsync(ubuntuId, linuxRelease.Tag, "admin");
+        Assert.True(ubuntuResult.Ok, ubuntuResult.Error);
+        Assert.Equal(linuxRelease.Tag, await ubuntuRequestedVersion.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+
         var windowsMachine = Machine with { Os = "Windows", Architecture = "x64" };
         var (windowsId, windowsKey) = await RegisterAsync("Windows updater test", windowsMachine);
         var windowsRequest = new TaskCompletionSource<AgentUpdateRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
