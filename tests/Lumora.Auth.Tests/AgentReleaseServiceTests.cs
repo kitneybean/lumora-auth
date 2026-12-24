@@ -17,6 +17,18 @@ public sealed class AgentReleaseServiceTests
     }
 
     [Theory]
+    [InlineData("Ubuntu 24.04.3 LTS x64", "lumora-agent-linux-x64.tar.gz")]
+    [InlineData("Debian GNU/Linux 12 x64", "lumora-agent-linux-x64.tar.gz")]
+    [InlineData("Amazon Linux 2023 arm64", "lumora-agent-linux-arm64.tar.gz")]
+    public void Linux_distribution_descriptions_select_verified_release_asset(string os, string expected)
+    {
+        var release = Release(expected, expected + ".attestation.jsonl");
+
+        Assert.True(AgentReleaseService.IsLinux(os));
+        Assert.Equal(expected, AgentReleaseService.CompatibleAsset(os, release));
+    }
+
+    [Theory]
     [InlineData("Windows x64", "lumora-agent-win-x64.zip")]
     public void Windows_asset_requires_an_offline_provenance_bundle(string os, string expected)
     {
