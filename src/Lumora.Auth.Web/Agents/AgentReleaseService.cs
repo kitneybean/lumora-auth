@@ -52,12 +52,36 @@ public sealed class AgentReleaseService(
     public static bool IsNewer(string? installed, AgentReleaseInfo latest) =>
         TryVersion(installed, out var current) && latest.Version > current;
 
+    public static bool IsLinux(string? os)
+    {
+        if (string.IsNullOrWhiteSpace(os))
+            return false;
+
+        return os.Contains("linux", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("ubuntu", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("debian", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("raspbian", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("alpine", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("fedora", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("centos", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("red hat", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("rocky", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("alma", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("oracle linux", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("suse", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("opensuse", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("arch", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("manjaro", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("gentoo", StringComparison.OrdinalIgnoreCase)
+            || os.StartsWith("amazon linux", StringComparison.OrdinalIgnoreCase);
+    }
+
     public static string? CompatibleAsset(string? os, AgentReleaseInfo latest)
     {
         if (string.IsNullOrWhiteSpace(os))
             return null;
         var platform = os.Contains("windows", StringComparison.OrdinalIgnoreCase) ? "win"
-            : os.Contains("linux", StringComparison.OrdinalIgnoreCase) ? "linux"
+            : IsLinux(os) ? "linux"
             : null;
         var architecture = os.Contains("arm64", StringComparison.OrdinalIgnoreCase) ? "arm64"
             : os.Contains("x64", StringComparison.OrdinalIgnoreCase) || os.Contains("x86_64", StringComparison.OrdinalIgnoreCase) ? "x64"

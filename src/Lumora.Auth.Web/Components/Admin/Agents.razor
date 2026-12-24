@@ -411,7 +411,7 @@ else
         }
     }
 
-    private static bool IsLinux(string? os) => os?.Contains("linux", StringComparison.OrdinalIgnoreCase) == true;
+    private static bool IsLinux(string? os) => AgentReleaseService.IsLinux(os);
     private static bool IsWindows(string? os) => os?.Contains("windows", StringComparison.OrdinalIgnoreCase) == true;
     private static bool IsSupportedUpdatePlatform(string? os) => IsLinux(os) || IsWindows(os);
 
