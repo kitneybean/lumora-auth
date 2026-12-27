@@ -220,6 +220,67 @@ public class AgentTests(LumoraAppFactory app)
     }
 
     [Fact]
+    public async Task Deleting_managed_server_files_waits_for_agent_confirmation()
+    {
+        var (agentId, key) = await RegisterAsync("Production cleanup host");
+        var serverId = await CreateManagedServerAsync("Cleanup realm", agentId, 25614);
+        await using var hub = Connect(key);
+        var removeCalled = new TaskCompletionSource<(Guid ServerId, bool DeleteFiles)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.On<Guid, bool, AgentResult>(AgentMethods.RemoveServer, (id, deleteFiles) =>
+        {
+            removeCalled.TrySetResult((id, deleteFiles));
+            return AgentResult.Success;
+        });
+        await hub.StartAsync();
+        await hub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, Machine);
+
+        var error = await app.Services.GetRequiredService<ServerService>().DeleteAsync(serverId, deleteFiles: true);
+
+        Assert.Null(error);
+        Assert.Equal((serverId, true), await removeCalled.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        await app.WithDbAsync(async db => Assert.False(await db.Servers.AnyAsync(server => server.Id == serverId)));
+    }
+
+    [Fact]
+    public async Task Deleting_server_files_while_agent_is_offline_keeps_record_and_data()
+    {
+        var (agentId, _) = await RegisterAsync("Offline cleanup host");
+        var serverId = await CreateManagedServerAsync("Offline realm", agentId, 25615);
+
+        var error = await app.Services.GetRequiredService<ServerService>().DeleteAsync(serverId, deleteFiles: true);
+
+        Assert.Contains("Файлы и мир сохранены", error);
+        await app.WithDbAsync(async db => Assert.True(await db.Servers.AnyAsync(server => server.Id == serverId)));
+    }
+
+    [Fact]
+    public async Task Agent_orphan_inventory_is_read_only_until_admin_confirms_cleanup()
+    {
+        var (agentId, key) = await RegisterAsync("Orphan inventory host");
+        var orphanId = Guid.NewGuid();
+        await using var hub = Connect(key);
+        hub.On<IReadOnlyList<OrphanedServerDataDto>>(AgentMethods.ListOrphanedServerData,
+            () => [new OrphanedServerDataDto(orphanId, 512, 64)]);
+        var deleteCalled = new TaskCompletionSource<Guid>(TaskCreationOptions.RunContinuationsAsynchronously);
+        hub.On<Guid, AgentResult>(AgentMethods.DeleteOrphanedServerData, id =>
+        {
+            deleteCalled.TrySetResult(id);
+            return AgentResult.Success;
+        });
+        await hub.StartAsync();
+        await hub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, Machine);
+
+        var (items, error) = await app.Services.GetRequiredService<AgentService>().ListOrphanedServerDataAsync(agentId);
+        Assert.Null(error);
+        Assert.Equal(new OrphanedServerDataDto(orphanId, 512, 64), Assert.Single(items!));
+
+        var deleted = await app.Services.GetRequiredService<AgentService>()
+            .DeleteOrphanedServerDataAsync(agentId, orphanId, "admin");
+        Assert.True(deleted.Ok);
+        Assert.Equal(orphanId, await deleteCalled.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+    }
+
+    [Fact]
     public async Task Deleting_test_copy_waits_for_agent_confirmation_before_removing_record()
     {
         var (agentId, key) = await RegisterAsync("Test deletion host");
@@ -265,7 +326,7 @@ public class AgentTests(LumoraAppFactory app)
 
         var error = await app.Services.GetRequiredService<ServerService>().DeleteAsync(serverId);
 
-        Assert.Contains("Данные мира сохранены", error);
+        Assert.Contains("Файлы и мир сохранены", error);
         await app.WithDbAsync(async db => Assert.True(await db.Servers.AnyAsync(server => server.Id == serverId)));
     }
 

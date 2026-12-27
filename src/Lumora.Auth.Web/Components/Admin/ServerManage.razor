@@ -279,6 +279,26 @@
         break;
 
     case "files":
+        @if (server.AgentId is not null)
+        {
+            <div class="alert alert-warning d-flex flex-wrap gap-2 align-items-center justify-content-between">
+                <div>
+                    <strong>Очистка мира</strong>
+                    <div class="small">Удаляет текущий каталог level-name с агентского хоста. Резервные копии не удаляются. Сервер должен быть остановлен.</div>
+                </div>
+                @if (confirmWorldDelete)
+                {
+                    <div class="d-flex gap-2">
+                        <button class="btn btn-sm btn-danger" @onclick="DeleteWorldAsync" disabled="@(busy || status?.State is not (ManagedServerState.Stopped or ManagedServerState.Crashed))">Удалить мир навсегда</button>
+                        <button class="btn btn-sm btn-outline-secondary" @onclick="() => confirmWorldDelete = false">Отмена</button>
+                    </div>
+                }
+                else
+                {
+                    <button class="btn btn-sm btn-outline-danger" @onclick="() => confirmWorldDelete = true" disabled="@(busy || status?.State is not (ManagedServerState.Stopped or ManagedServerState.Crashed))">Удалить мир…</button>
+                }
+            </div>
+        }
         @if (editingFile is not null)
         {
             <div class="d-flex align-items-center gap-2 mb-2">
@@ -492,6 +512,7 @@
     private string playerName = "";
 
     private string filePath = "";
+    private bool confirmWorldDelete;
     private ServerFileListDto? files;
     private ServerFileContentDto? editingFile;
     private string fileText = "";
@@ -822,6 +843,19 @@
         var result = await AgentsService.CommandAsync(Id, AgentMethods.DeleteBackup, [Id, name], actor, name);
         Show(result, $"Бэкап {name} удалён.");
         await LoadBackupsAsync();
+    }
+
+    private async Task DeleteWorldAsync()
+    {
+        if (!confirmWorldDelete || server?.AgentId is null)
+            return;
+        busy = true;
+        var result = await AgentsService.CommandAsync(Id, AgentMethods.DeleteWorld, [Id], actor,
+            timeout: TimeSpan.FromMinutes(10));
+        busy = false;
+        confirmWorldDelete = false;
+        Show(result, "Каталог мира удалён. Резервные копии сохранены.");
+        await OpenDirAsync("");
     }
 
     private async Task SaveSettingsAsync()

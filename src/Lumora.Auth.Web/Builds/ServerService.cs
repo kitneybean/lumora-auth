@@ -58,20 +58,22 @@ public sealed class ServerService(IDbContextFactory<LumoraDbContext> dbFactory, 
         return null;
     }
 
-    public async Task<string?> DeleteAsync(Guid id, CancellationToken ct = default)
+    public async Task<string?> DeleteAsync(Guid id, bool deleteFiles = false, CancellationToken ct = default)
     {
         await using var db = await dbFactory.CreateDbContextAsync(ct);
         var server = await db.Servers.AsNoTracking().FirstOrDefaultAsync(s => s.Id == id, ct);
         if (server is null)
             return null;
         var agentId = server.AgentId;
-        if (server.IsTestInstance)
+        if (server.IsTestInstance || deleteFiles)
         {
-            if (agentId is not { } testAgentId)
-                return "Тестовый сервер не удалён: он не привязан к агенту, поэтому каталог нельзя очистить безопасно.";
-            var removed = await agents.RemoveServerAsync(testAgentId, id, deleteFiles: true, ct);
+            if (agentId is not { } cleanupAgentId)
+                return server.IsTestInstance
+                    ? "Тестовый сервер не удалён: он не привязан к агенту, поэтому каталог нельзя очистить безопасно."
+                    : "Файлы не удалены: сервер не привязан к агенту. Запись сохранена.";
+            var removed = await agents.RemoveServerAsync(cleanupAgentId, id, deleteFiles: true, ct);
             if (!removed.Ok)
-                return $"Тестовый сервер не удалён: {removed.Error} Данные мира сохранены.";
+                return $"Сервер не удалён: {removed.Error} Файлы и мир сохранены.";
         }
         await db.Servers.Where(s => s.Id == id).ExecuteDeleteAsync(ct);
         if (agentId is not null && !server.IsTestInstance)

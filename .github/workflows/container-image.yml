@@ -1,6 +1,8 @@
 name: Build Lumora Auth candidate image
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       source_sha:
@@ -21,16 +23,20 @@ jobs:
       - name: Checkout selected source
         uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.source_sha }}
           fetch-depth: 0
 
       - name: Require source commit to be on main
+        id: source
         env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
+          SOURCE_SHA_INPUT: ${{ inputs.source_sha }}
         run: |
+          SOURCE_SHA="$SOURCE_SHA_INPUT"
+          if [[ -z "$SOURCE_SHA" ]]; then SOURCE_SHA="$(git rev-parse HEAD)"; fi
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           git fetch origin main
           git merge-base --is-ancestor "$SOURCE_SHA" origin/main
+          echo "sha=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
       - name: Set up .NET
         uses: actions/setup-dotnet@v5
@@ -57,11 +63,11 @@ jobs:
           context: .
           file: src/Lumora.Auth.Web/Dockerfile
           push: true
-          tags: ghcr.io/${{ github.repository }}:sha-${{ inputs.source_sha }}-${{ github.run_id }}
-          build-args: LUMORA_IMAGE_REVISION=${{ inputs.source_sha }}
+          tags: ghcr.io/${{ github.repository }}:sha-${{ steps.source.outputs.sha }}-${{ github.run_id }}
+          build-args: LUMORA_IMAGE_REVISION=${{ steps.source.outputs.sha }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ inputs.source_sha }}
+            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
           provenance: mode=max
 
       - name: Attest image digest
@@ -74,3 +80,7 @@ jobs:
       - name: Publish staging reference
         run: |
           echo "Candidate image: ghcr.io/${GITHUB_REPOSITORY}@${{ steps.build.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${GITHUB_EVENT_NAME}" == "release" ]]; then
+            echo "Release: ${GITHUB_REF_NAME}" >> "$GITHUB_STEP_SUMMARY"
+            echo "This workflow only builds and publishes the image. Deployment remains a separate manual action." >> "$GITHUB_STEP_SUMMARY"
+          fi

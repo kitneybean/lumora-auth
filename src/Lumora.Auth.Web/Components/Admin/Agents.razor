@@ -268,6 +268,67 @@ else
         </table>
     </div>
     <p class="small text-body-secondary">Отозванный агент сразу отключается; игровые серверы на машине продолжат работать, но управлять ими с сайта будет нельзя.</p>
+    <div class="card mt-4">
+        <div class="card-body">
+            <h2 class="h5">Каталоги без сервера в панели</h2>
+            <p class="small text-body-secondary">Проверка ищет до 500 UUID-каталогов серверов и бэкапов, которые больше не назначены этому агенту. Удаление выполняется только после отдельного подтверждения и ответа агента.</p>
+            @foreach (var a in agents)
+            {
+                <details class="border-top py-2">
+                    <summary class="fw-semibold">@a.Name · @a.Hostname</summary>
+                    @if (Connections.IsOnline(a.Id))
+                    {
+                        <button class="btn btn-sm btn-outline-secondary mt-2" @onclick="() => ScanOrphansAsync(a)" disabled="@scanningOrphans.Contains(a.Id)">@(scanningOrphans.Contains(a.Id) ? "Проверяю…" : "Проверить хранилище")</button>
+                        @if (orphanErrors.TryGetValue(a.Id, out var scanError))
+                        {
+                            <div class="alert alert-warning py-2 mt-2">@scanError</div>
+                        }
+                        else if (orphanedData.TryGetValue(a.Id, out var orphanItems))
+                        {
+                            @if (orphanItems.Count == 0)
+                            {
+                                <div class="small text-success mt-2">Бесхозных каталогов не найдено.</div>
+                            }
+                            else
+                            {
+                                <div class="table-responsive mt-2">
+                                    <table class="table table-sm align-middle mb-0">
+                                        <thead><tr><th>UUID</th><th>Каталог сервера</th><th>Бэкапы</th><th></th></tr></thead>
+                                        <tbody>
+                                            @foreach (var item in orphanItems)
+                                            {
+                                                var key = $"{a.Id:N}:{item.ServerId:N}";
+                                                <tr @key="item.ServerId">
+                                                    <td><code>@item.ServerId</code></td>
+                                                    <td>@FormatOrphanSize(item.ServerSizeMb)</td>
+                                                    <td>@FormatOrphanSize(item.BackupSizeMb)</td>
+                                                    <td class="text-end text-nowrap">
+                                                        @if (confirmOrphan == key)
+                                                        {
+                                                            <button class="btn btn-sm btn-danger" @onclick="() => DeleteOrphanAsync(a, item.ServerId)">Удалить навсегда</button>
+                                                            <button class="btn btn-sm btn-link" @onclick="() => confirmOrphan = null">Отмена</button>
+                                                        }
+                                                        else
+                                                        {
+                                                            <button class="btn btn-sm btn-outline-danger" @onclick="() => confirmOrphan = key">Удалить…</button>
+                                                        }
+                                                    </td>
+                                                </tr>
+                                            }
+                                        </tbody>
+                                    </table>
+                                </div>
+                            }
+                        }
+                    }
+                    else
+                    {
+                        <div class="small text-body-secondary mt-2">Чтобы проверить хранилище, агент должен быть в сети.</div>
+                    }
+                </details>
+            }
+        </div>
+    </div>
 }
 
 @code {
@@ -288,6 +349,10 @@ else
     private string? testRoleError;
     private string? testRoleMessage;
     private readonly Dictionary<Guid, string> updateMessages = [];
+    private readonly Dictionary<Guid, IReadOnlyList<OrphanedServerDataDto>> orphanedData = [];
+    private readonly Dictionary<Guid, string> orphanErrors = [];
+    private readonly HashSet<Guid> scanningOrphans = [];
+    private string? confirmOrphan;
     private readonly Dictionary<Guid, PendingAgentUpdate> pendingAgentUpdates = [];
     private readonly Dictionary<Guid, string> bootstrapServiceInputs = [];
     private string? actor;
@@ -428,6 +493,35 @@ else
         await ReloadAsync();
     }
 
+    private async Task ScanOrphansAsync(Agent agent)
+    {
+        scanningOrphans.Add(agent.Id);
+        orphanErrors.Remove(agent.Id);
+        try
+        {
+            var (items, error) = await AgentsService.ListOrphanedServerDataAsync(agent.Id);
+            if (error is not null)
+                orphanErrors[agent.Id] = error;
+            else
+                orphanedData[agent.Id] = items ?? [];
+        }
+        finally
+        {
+            scanningOrphans.Remove(agent.Id);
+        }
+    }
+
+    private async Task DeleteOrphanAsync(Agent agent, Guid serverId)
+    {
+        confirmOrphan = null;
+        var result = await AgentsService.DeleteOrphanedServerDataAsync(agent.Id, serverId, actor);
+        if (!result.Ok)
+            orphanErrors[agent.Id] = result.Error ?? "Агент не подтвердил очистку.";
+        else
+            orphanErrors.Remove(agent.Id);
+        await ScanOrphansAsync(agent);
+    }
+
     private async Task UpdateAgentAsync(Agent a)
     {
         if (latestRelease is null || updating is not null)
@@ -456,6 +550,8 @@ else
     }
 
     private static string FormatMb(long mb) => mb >= 1024 ? $"{mb / 1024.0:0.#} ГБ" : $"{mb} МБ";
+
+    private static string FormatOrphanSize(long? mb) => mb is { } size ? FormatMb(size) : "не удалось измерить";
 
     private static string NormalizeVersion(string version) => version.Trim().TrimStart('v', 'V');
 

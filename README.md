@@ -149,9 +149,10 @@ authlib-injector (AGPL-3.0, [исходники](https://github.com/yushijinhun/
 
 ### Кандидат релиза и staging
 
-Для сборки кандидата откройте GitHub Actions → **Build Lumora Auth candidate image**, укажите полный SHA коммита
-из `main` и запустите workflow. Он запускает `dotnet test`, публикует образ в GHCR и выводит неизменяемый
-digest (`ghcr.io/kitneybean/lumora-auth@sha256:…`). Workflow не создаёт GitHub Release и не переключает production.
+Для сборки кандидата вручную откройте GitHub Actions → **Build Lumora Auth candidate image**, укажите полный SHA
+коммита из `main` и запустите workflow. Также публикация GitHub Release с тегом, указывающим на коммит из `main`,
+запускает эту же проверку и сборку. Оба пути выполняют `dotnet test`, публикуют образ в GHCR и выводят неизменяемый
+digest (`ghcr.io/kitneybean/lumora-auth@sha256:…`). Сборка не развёртывает образ и не переключает production.
 
 На сервере с существующим `deploy/.env` задайте отдельные staging-пароли из `.env.example`. Если образ GHCR
 приватный, заранее выполните `docker login ghcr.io` с credential, имеющим только `read:packages`. Затем запустите:

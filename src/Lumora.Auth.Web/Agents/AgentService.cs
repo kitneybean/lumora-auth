@@ -162,6 +162,40 @@ public sealed partial class AgentService(
         return result;
     }
 
+    public async Task<(IReadOnlyList<OrphanedServerDataDto>? Items, string? Error)> ListOrphanedServerDataAsync(Guid agentId, CancellationToken ct = default)
+    {
+        if (!connections.IsOnline(agentId))
+            return (null, "Агент не в сети.");
+        try
+        {
+            var items = await connections.InvokeAsync<IReadOnlyList<OrphanedServerDataDto>>(
+                agentId, AgentMethods.ListOrphanedServerData, [], TimeSpan.FromSeconds(20), ct);
+            audit.Log("admin.agent.orphan.scan", true, null, null, null, $"агент {agentId}; найдено {items.Count} каталогов");
+            return (items, null);
+        }
+        catch (Exception e) when (e is AgentOfflineException or OperationCanceledException or HubException or IOException)
+        {
+            return (null, "Не удалось получить список каталогов от агента. Проверьте, что агент обновлён и подключён.");
+        }
+    }
+
+    public async Task<AgentResult> DeleteOrphanedServerDataAsync(Guid agentId, Guid serverId, string? actor, CancellationToken ct = default)
+    {
+        AgentResult result;
+        try
+        {
+            result = await connections.InvokeAsync<AgentResult>(agentId, AgentMethods.DeleteOrphanedServerData,
+                [serverId], TimeSpan.FromMinutes(2), ct);
+        }
+        catch (Exception e) when (e is AgentOfflineException or OperationCanceledException or HubException or IOException)
+        {
+            result = AgentResult.Fail("Агент не подтвердил очистку. Каталог не удалён.");
+        }
+        audit.Log("admin.agent.orphan.delete", result.Ok, null, actor, null,
+            $"агент {agentId}; сервер {serverId}" + (result.Ok ? "" : $" — {result.Error}"));
+        return result;
+    }
+
     public async Task<AgentResult> UpdateAgentAsync(Guid agentId, string tag, string? actor, CancellationToken ct = default)
     {
         var agent = await FindAsync(agentId, ct);

@@ -1,6 +1,6 @@
 # Deploying Lumora Auth candidates
 
-This workflow builds immutable container candidates and can deploy them to the isolated staging slot. Production promotion is a separate manual action. It does not create a GitHub Release, tag, or launcher update.
+This workflow builds immutable container candidates and can deploy them to the isolated staging slot. Production promotion is a separate manual action. Publishing a GitHub Release can start the image build, but never deploys the panel by itself.
 
 ## Host prerequisites
 
@@ -16,7 +16,7 @@ The production Compose project is pinned to `lumora-auth`, matching the existing
 
 ## Candidate and staging flow
 
-1. From the trusted `main` branch, manually run **Build Lumora Auth candidate image** with a full commit SHA already reachable from `main`. The job runs `dotnet test`, publishes an image addressed by digest, and writes its immutable reference to the job summary.
+1. Build a candidate by manually running **Build Lumora Auth candidate image** with a full commit SHA reachable from `main`, or by publishing a GitHub Release whose tag points to a commit on `main`. Both paths run `dotnet test`, publish an image addressed by digest, and write its immutable reference to the job summary. The release path only builds and publishes the image; it does not deploy it.
 2. In **Admin → Deployments**, select that `ghcr.io/kitneybean/lumora-auth@sha256:…` digest and deploy to `staging`. The runner uses a separate PostgreSQL database and `/data` volume, binds staging to `127.0.0.1:8081`, and records the digest only after `/healthz` is healthy.
 3. Validate the candidate from the host with `curl -fsS http://127.0.0.1:8081/healthz`, then exercise login, launcher metadata, file download/range requests, and an isolated test server. Do not put real player data in staging.
 

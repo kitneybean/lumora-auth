@@ -148,7 +148,11 @@
                             }
                             else
                             {
-                                <div>Запись исчезнет из панели и списка лаунчера. Каталог и мир на игровом хосте останутся, но сервер будет отвязан от панели. Для проверки сборки используйте «Создать тестовую копию».</div>
+                                <div>Можно удалить только запись либо дождаться подтверждения агента и удалить каталог сервера, мир и резервные копии. При недоступном агенте удаление файлов не подтверждается, запись останется в панели.</div>
+                                <div class="form-check mt-2">
+                                    <input class="form-check-input" type="checkbox" id="confirm-server-delete-files" @bind="deleteServerFiles" disabled="@(edit.AgentId is null)" />
+                                    <label class="form-check-label" for="confirm-server-delete-files">@(edit.AgentId is null ? "Файлы нельзя удалить: агент не назначен" : "Также удалить файлы сервера, мир и резервные копии с агента")</label>
+                                </div>
                                 <div class="form-check mt-2">
                                     <input class="form-check-input" type="checkbox" id="confirm-server-delete" @bind="deleteEffectsConfirmed" />
                                     <label class="form-check-label" for="confirm-server-delete">Подтверждаю удаление записи сервера из панели.</label>
@@ -167,7 +171,7 @@
                             }
                             else
                             {
-                                <button class="btn btn-danger ms-auto" @onclick="DeleteAsync" disabled="@(!deleteEffectsConfirmed)">@(edit.IsTestInstance ? "Удалить тестовую копию" : "Удалить запись из панели")</button>
+                                <button class="btn btn-danger ms-auto" @onclick="DeleteAsync" disabled="@(!deleteEffectsConfirmed)">@(edit.IsTestInstance || deleteServerFiles ? "Удалить сервер и данные" : "Удалить запись из панели")</button>
                             }
                         }
                     </div>
@@ -189,6 +193,7 @@
     private bool isNew;
     private bool confirmDelete;
     private bool deleteEffectsConfirmed;
+    private bool deleteServerFiles;
     private bool busyTest;
     private string? error;
     private string? saved;
@@ -231,6 +236,7 @@
         isNew = true;
         confirmDelete = false;
         deleteEffectsConfirmed = false;
+        deleteServerFiles = false;
         error = null;
         edit = new GameServer
         {
@@ -246,6 +252,7 @@
         isNew = false;
         confirmDelete = false;
         deleteEffectsConfirmed = false;
+        deleteServerFiles = false;
         error = null;
         edit = new GameServer
         {
@@ -295,7 +302,7 @@
     {
         if (edit is null || !deleteEffectsConfirmed)
             return;
-        error = await ServersService.DeleteAsync(edit.Id);
+        error = await ServersService.DeleteAsync(edit.Id, deleteServerFiles);
         if (error is not null)
             return;
         await Audit.LogAsync("server.delete", $"{edit.Name} {edit.Address}:{edit.Port}");
@@ -308,6 +315,7 @@
     {
         confirmDelete = true;
         deleteEffectsConfirmed = false;
+        deleteServerFiles = edit is { IsTestInstance: false, AgentId: not null };
     }
 
     private async Task CreateTestAsync()

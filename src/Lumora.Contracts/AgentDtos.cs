@@ -12,6 +12,9 @@ public static class AgentMethods
     public const string UpdateAgent = "UpdateAgent";
     public const string UpdateWindowsAgent = "UpdateWindowsAgent";
     public const string RemoveServer = "RemoveServer";
+    public const string DeleteWorld = "DeleteWorld";
+    public const string ListOrphanedServerData = "ListOrphanedServerData";
+    public const string DeleteOrphanedServerData = "DeleteOrphanedServerData";
     public const string Install = "Install";
     public const string Start = "Start";
     public const string Stop = "Stop";
@@ -70,6 +73,9 @@ public sealed record AgentMachineDto(
     long DiskTotalMb,
     IReadOnlyList<string>? Capabilities = null,
     string? ServiceName = null);
+
+/// <summary>Disk usage for a server data folder no longer assigned by the panel.</summary>
+public sealed record OrphanedServerDataDto(Guid ServerId, long? ServerSizeMb, long? BackupSizeMb);
 
 /// <summary>POST /api/agent/register: exchanges a one-time join token for the agent key.</summary>
 public sealed record AgentRegisterRequest(string Token, string? Name, AgentMachineDto Machine);
