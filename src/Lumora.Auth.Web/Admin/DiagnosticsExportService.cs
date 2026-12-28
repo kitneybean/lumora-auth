@@ -3,6 +3,7 @@ using System.Reflection;
 using Lumora.Auth.Core.Entities;
 using Lumora.Auth.Data;
 using Lumora.Auth.Web.Agents;
+using Lumora.Auth.Web.Security;
 using Lumora.Contracts;
 using Microsoft.EntityFrameworkCore;
 
@@ -12,9 +13,14 @@ namespace Lumora.Auth.Web.Admin;
 public sealed class DiagnosticsExportService(
     IDbContextFactory<LumoraDbContext> dbFactory,
     AgentConnectionManager connections,
+    AuditService audit,
     IHostEnvironment environment,
     TimeProvider time)
 {
+    private const int MaxAgents = 256;
+    private const int MaxServers = 2048;
+    private const int MaxPendingMigrations = 256;
+
     public sealed record AgentSnapshot(Guid Id, bool Online, string? Version, string? Os, int? CpuCount,
         long? MemoryTotalMb, long? DiskFreeMb, double? CpuPercent, long? MemoryUsedMb,
         int ServerCount, double? HeartbeatAgeSeconds);
@@ -40,7 +46,13 @@ public sealed class DiagnosticsExportService(
         IReadOnlyList<AgentSnapshot> Agents, IReadOnlyList<ServerSnapshot> Servers,
         IReadOnlyList<TestSnapshot> RecentTests, IReadOnlyList<AuditSnapshot> RecentFailedActions,
         IReadOnlyList<OperationEventSnapshot> RecentOperationEvents,
+        AuditService.QueueStatus AuditQueue,
+        IReadOnlyList<string> TruncatedSections,
         string ExcludedData);
+
+    private sealed record AgentSource(Guid Id, string? Version, int CpuCount, long MemoryMb, int ServerCount);
+    private sealed record ServerSource(Guid Id, Guid? AgentId, bool IsTestInstance, bool IsEnabled,
+        Guid? GameBuildId, int? DraftRevision, int? PublishedRevision);
 
     public async Task<Snapshot> CreateAsync(CancellationToken ct = default)
     {
@@ -52,21 +64,47 @@ public sealed class DiagnosticsExportService(
         var databaseReachable = false;
         int? pendingMigrationCount = null;
         IReadOnlyList<string> pendingMigrations = [];
-        List<Agent> agents = [];
-        List<GameServer> servers = [];
+        List<AgentSource> agents = [];
+        List<ServerSource> servers = [];
         List<BuildTestRun> tests = [];
         List<AuditSource> failedActions = [];
         List<AuditSource> operationEvents = [];
+        var truncatedSections = new List<string>();
         try
         {
             await using var db = await dbFactory.CreateDbContextAsync(ct);
             databaseReachable = await db.Database.CanConnectAsync(ct);
             if (databaseReachable)
             {
-                pendingMigrations = (await db.Database.GetPendingMigrationsAsync(ct)).ToArray();
-                pendingMigrationCount = pendingMigrations.Count;
-                agents = await db.Agents.AsNoTracking().OrderBy(a => a.Id).ToListAsync(ct);
-                servers = await db.Servers.AsNoTracking().Include(s => s.GameBuild).OrderBy(s => s.Id).ToListAsync(ct);
+                var allPendingMigrations = (await db.Database.GetPendingMigrationsAsync(ct)).ToArray();
+                pendingMigrationCount = allPendingMigrations.Length;
+                pendingMigrations = allPendingMigrations.Take(MaxPendingMigrations).ToArray();
+                if (allPendingMigrations.Length > MaxPendingMigrations)
+                    truncatedSections.Add("pendingMigrations");
+
+                var agentRows = await db.Agents.AsNoTracking().OrderByDescending(a => a.LastSeenAt != null)
+                    .ThenByDescending(a => a.LastSeenAt).ThenBy(a => a.Id).Take(MaxAgents + 1)
+                    .Select(a => new AgentSource(a.Id, a.Version, a.CpuCount, a.MemoryMb, a.Servers.Count))
+                    .ToListAsync(ct);
+                if (agentRows.Count > MaxAgents)
+                {
+                    agentRows.RemoveAt(agentRows.Count - 1);
+                    truncatedSections.Add("agents");
+                }
+                agents = agentRows;
+
+                var serverRows = await db.Servers.AsNoTracking().OrderByDescending(s => s.IsTestInstance)
+                    .ThenByDescending(s => s.IsEnabled).ThenBy(s => s.Id).Take(MaxServers + 1)
+                    .Select(s => new ServerSource(s.Id, s.AgentId, s.IsTestInstance, s.IsEnabled, s.GameBuildId,
+                        s.GameBuild == null ? null : s.GameBuild.DraftRevision,
+                        s.GameBuild == null ? null : s.GameBuild.Revision))
+                    .ToListAsync(ct);
+                if (serverRows.Count > MaxServers)
+                {
+                    serverRows.RemoveAt(serverRows.Count - 1);
+                    truncatedSections.Add("servers");
+                }
+                servers = serverRows;
                 tests = await db.BuildTestRuns.AsNoTracking().OrderByDescending(r => r.CompletedAt).Take(25).ToListAsync(ct);
                 failedActions = await db.AuditEvents.AsNoTracking().Where(e => !e.Success)
                     .OrderByDescending(e => e.At).Take(50)
@@ -85,6 +123,13 @@ public sealed class DiagnosticsExportService(
         {
             databaseReachable = false;
             pendingMigrationCount = null;
+            pendingMigrations = [];
+            agents.Clear();
+            servers.Clear();
+            tests.Clear();
+            failedActions.Clear();
+            operationEvents.Clear();
+            truncatedSections.Clear();
         }
 
         var agentSnapshots = agents.Select(agent =>
@@ -96,7 +141,7 @@ public sealed class DiagnosticsExportService(
                 online ? live!.Machine?.MemoryMb : agent.MemoryMb,
                 online ? live!.Machine?.DiskFreeMb : null,
                 online ? live!.CpuPercent : null, online ? live!.MemoryUsedMb : null,
-                servers.Count(s => s.AgentId == agent.Id), online ? Math.Max(0, (now - live!.LastHeartbeat).TotalSeconds) : null);
+                agent.ServerCount, online ? Math.Max(0, (now - live!.LastHeartbeat).TotalSeconds) : null);
         }).ToArray();
 
         var serverSnapshots = servers.Select(server =>
@@ -107,7 +152,7 @@ public sealed class DiagnosticsExportService(
             var error = status?.LastError;
             return new ServerSnapshot(server.Id, status?.OperationId, server.IsTestInstance, server.IsEnabled, live is not null,
                 status?.State.ToString(), ActivityStage(status?.Activity), status?.ProgressPercent,
-                server.GameBuildId, server.GameBuild?.DraftRevision, server.GameBuild?.Revision,
+                server.GameBuildId, server.DraftRevision, server.PublishedRevision,
                 status?.InstalledRevision, !string.IsNullOrWhiteSpace(error), ErrorCategory(error),
                 status?.CpuPercent, status?.MemoryMb, status?.DiskUsedMb,
                 (lastStatus?.RecentOperations ?? []).Where(item => item.OperationId.HasValue)
@@ -129,6 +174,8 @@ public sealed class DiagnosticsExportService(
                 .Where(item => item.OperationId.HasValue)
                 .Select(item => new OperationEventSnapshot(item.Item.At, SafeAction(item.Item.Action), item.Item.Success, item.OperationId!.Value))
                 .ToArray(),
+            audit.Status,
+            truncatedSections,
             "Player names and lists, emails, IPs, hostnames, server console/chat, raw errors, audit actors and details are excluded.");
     }
 

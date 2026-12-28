@@ -137,8 +137,6 @@ public sealed class ServerService(IDbContextFactory<LumoraDbContext> dbFactory, 
             AutoRestart = false,
             BackupsToKeep = 2,
             ServerProperties = TestProperties(source.ServerProperties),
-            EulaAcceptedAt = source.EulaAcceptedAt,
-            EulaAcceptedBy = source.EulaAcceptedBy,
         };
         db.Servers.Add(test);
         await db.SaveChangesAsync(ct);

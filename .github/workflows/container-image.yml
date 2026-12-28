@@ -31,8 +31,7 @@ jobs:
         env:
           SOURCE_SHA_INPUT: ${{ inputs.source_sha }}
         run: |
-          SOURCE_SHA="$SOURCE_SHA_INPUT"
-          if [[ -z "$SOURCE_SHA" ]]; then SOURCE_SHA="$(git rev-parse HEAD)"; fi
+          SOURCE_SHA="${SOURCE_SHA_INPUT:-$(git rev-parse HEAD)}"
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
           git fetch origin main
           git merge-base --is-ancestor "$SOURCE_SHA" origin/main

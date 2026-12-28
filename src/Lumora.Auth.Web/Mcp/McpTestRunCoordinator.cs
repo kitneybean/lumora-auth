@@ -13,7 +13,10 @@ public sealed record McpTestRunStatus(Guid OperationId, Guid ServerId, Guid Buil
     DateTimeOffset? CompletedAt);
 
 /// <summary>Runs long server checks outside the MCP request so transports can poll instead of timing out.</summary>
-public sealed class McpTestRunCoordinator(IServiceScopeFactory scopeFactory, ILogger<McpTestRunCoordinator> logger)
+public sealed class McpTestRunCoordinator(
+    IServiceScopeFactory scopeFactory,
+    ILogger<McpTestRunCoordinator> logger,
+    IMcpTestRunLockCoordinator runLocks)
     : BackgroundService
 {
     private const int HistoryLimit = 200;
@@ -22,6 +25,8 @@ public sealed class McpTestRunCoordinator(IServiceScopeFactory scopeFactory, ILo
     private readonly ConcurrentDictionary<Guid, McpTestRunStatus> _runs = new();
     private readonly ConcurrentDictionary<Guid, Guid> _activeServers = new();
     private readonly ConcurrentQueue<Guid> _history = new();
+
+    internal int HistoryCount => _history.Count;
 
     public bool TryQueue(McpTestRunRequest request, out McpTestRunStatus? status, out string? reason)
     {
@@ -35,10 +40,16 @@ public sealed class McpTestRunCoordinator(IServiceScopeFactory scopeFactory, ILo
 
         status = new McpTestRunStatus(request.OperationId, request.ServerId, request.BuildId, request.DraftRevision,
             "queued", "queued", null, null, DateTimeOffset.UtcNow, null);
-        _runs[request.OperationId] = status;
-        _history.Enqueue(request.OperationId);
+        if (!_runs.TryAdd(request.OperationId, status))
+        {
+            _activeServers.TryRemove(request.ServerId, out _);
+            status = null;
+            reason = "This operation ID is already in use.";
+            return false;
+        }
         if (_queue.Writer.TryWrite(request))
         {
+            _history.Enqueue(request.OperationId);
             TrimHistory();
             return true;
         }
@@ -65,6 +76,17 @@ public sealed class McpTestRunCoordinator(IServiceScopeFactory scopeFactory, ILo
             SetStage(request.OperationId, "install");
             try
             {
+                await using var lease = await runLocks.TryAcquireAsync(request.ServerId, stoppingToken);
+                if (lease is null)
+                {
+                    if (_runs.TryGetValue(request.OperationId, out var busy))
+                        _runs[request.OperationId] = busy with
+                        {
+                            State = "failed", Stage = "lock", Passed = false,
+                            FailureCategory = "busy", CompletedAt = DateTimeOffset.UtcNow,
+                        };
+                    continue;
+                }
                 await using var scope = scopeFactory.CreateAsyncScope();
                 var tools = scope.ServiceProvider.GetRequiredService<LumoraMcpTools>();
                 var outcome = await tools.ExecuteTestServerStartupAsync(request, stoppingToken);

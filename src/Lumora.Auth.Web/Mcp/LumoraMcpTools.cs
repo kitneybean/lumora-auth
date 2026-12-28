@@ -46,6 +46,7 @@ public sealed class LumoraMcpTools(
         return JsonSerializer.Serialize(items.Select(server => new
         {
             server.Id, server.Name, server.IsEnabled, server.IsTestInstance,
+            EulaAccepted = server.EulaAcceptedAt is not null,
             server.GameBuildId, Build = server.GameBuild?.Name, DraftRevision = server.GameBuild?.DraftRevision,
             PublishedRevision = server.GameBuild?.Revision,
             AgentOnline = server.AgentId is { } agentId && connections.IsOnline(agentId),
@@ -66,13 +67,14 @@ public sealed class LumoraMcpTools(
         return JsonSerializer.Serialize(new
         {
             server.Id, server.Name, server.IsTestInstance,
+            EulaAccepted = server.EulaAcceptedAt is not null,
             Build = server.GameBuild is null ? null : new { server.GameBuild.Id, server.GameBuild.Name, server.GameBuild.DraftRevision, server.GameBuild.Revision },
             Agent = agent is null ? null : new { agent.IsRevoked, agent.LastSeenAt, Online = connections.IsOnline(server.AgentId!.Value) },
             Status = SafeStatus(connections.Status(server.Id, server.AgentId))
         }, Json);
     }
 
-    [McpServerTool, Description("Reads a sanitized diagnostic text file from an isolated test server only. Allowed files are server.properties, eula.txt, logs/latest.log, and a crash report text file. Player activity, whitelist names, hostnames, IPs, emails, UUIDs, and secret-like values are removed; output is capped at 12 KiB. Read-only and audited.")]
+    [McpServerTool, Description("Reads a sanitized diagnostic text file from an isolated test server only. Allowed files are server.properties, eula.txt, logs/latest.log, and a crash report text file. Player activity, whitelist names, hostnames, IPs, emails, UUIDs, and secret-like values are removed; output is capped at 12 KiB. Log/crash output is omitted if whitelist or host identity data is missing or cannot be safely processed. Read-only and audited.")]
     public async Task<string> ReadTestServerFile(string serverId, string path, CancellationToken cancellationToken = default)
     {
         if (!Guid.TryParse(serverId, out var id)) return "serverId must be a GUID.";
@@ -112,8 +114,13 @@ public sealed class LumoraMcpTools(
     {
         if (!Guid.TryParse(serverId, out var id)) return "serverId must be a GUID.";
         var server = (await servers.ListAsync(cancellationToken)).FirstOrDefault(s => s.Id == id);
-        if (server is not { IsTestInstance: true, AgentId: not null, GameBuild: not null })
+        if (server is not { IsEnabled: true, IsTestInstance: true, AgentId: not null, GameBuild: not null })
             return "Only an isolated test server with an assigned agent and build can be tested.";
+        if (server.EulaAcceptedAt is null)
+        {
+            audit.Log("mcp.test-server.startup", false, null, Actor, null, $"server {id}; Minecraft EULA has not been accepted in server settings");
+            return "Accept the Minecraft EULA in the test server settings before running a startup check.";
+        }
         if (!connections.IsOnline(server.AgentId.Value)) return "The test server's agent is offline.";
 
         var request = new McpTestRunRequest(Guid.NewGuid(), id, server.AgentId.Value, server.GameBuild.Id,
@@ -150,11 +157,13 @@ public sealed class LumoraMcpTools(
             testRuns.SetStage(operationId, stage);
             if (request.AccessKeyId is { } keyId && !await accessKeys.IsActiveAsync(keyId, cancellationToken))
                 throw new OperationCanceledException("MCP key expired or revoked before the test started.", cancellationToken);
+            await EnsureTestRunTargetAsync(request, cancellationToken);
             var status = connections.Status(id, request.AgentId);
             if (status is null || status.InstalledBuildId != buildId || status.InstalledRevision != revision)
             {
                 var previousError = status?.LastError;
-                var result = await agents.CommandAsync(id, AgentMethods.Install, [id], request.Actor, $"test draft revision {revision}", TimeSpan.FromMinutes(20), cancellationToken, operationId);
+                await EnsureTestRunTargetAsync(request, cancellationToken);
+                var result = await agents.CommandAsync(id, AgentMethods.Install, [id], request.Actor, $"test draft revision {revision}", TimeSpan.FromMinutes(20), cancellationToken, operationId, request.AgentId, requireTestInstance: true);
                 if (!result.Ok) throw new InvalidOperationException(result.Error ?? "Agent rejected installation.");
                 status = await WaitForAsync(id, request.AgentId, s =>
                     s.InstalledBuildId == buildId && s.InstalledRevision == revision
@@ -170,7 +179,8 @@ public sealed class LumoraMcpTools(
             status = connections.Status(id, request.AgentId);
             if (status?.State is ManagedServerState.Running or ManagedServerState.Starting)
             {
-                var stopRunning = await agents.CommandAsync(id, AgentMethods.Stop, [id], request.Actor, "prepare MCP startup check", ct: cancellationToken, operationId: operationId);
+                await EnsureTestRunTargetAsync(request, cancellationToken);
+                var stopRunning = await agents.CommandAsync(id, AgentMethods.Stop, [id], request.Actor, "prepare MCP startup check", ct: cancellationToken, operationId: operationId, expectedAgentId: request.AgentId, requireTestInstance: true);
                 if (!stopRunning.Ok) throw new InvalidOperationException(stopRunning.Error ?? "Could not stop running test server.");
                 status = await WaitForAsync(id, request.AgentId, s => s.State == ManagedServerState.Stopped, TimeSpan.FromMinutes(2), cancellationToken, request.AccessKeyId)
                     ?? throw new TimeoutException("Running server did not stop in two minutes.");
@@ -179,7 +189,8 @@ public sealed class LumoraMcpTools(
             stage = "start";
             testRuns.SetStage(operationId, stage);
             var priorError = status?.LastError;
-            var start = await agents.CommandAsync(id, AgentMethods.Start, [id], request.Actor, "test startup", ct: cancellationToken, operationId: operationId);
+            await EnsureTestRunTargetAsync(request, cancellationToken);
+            var start = await agents.CommandAsync(id, AgentMethods.Start, [id], request.Actor, "test startup", ct: cancellationToken, operationId: operationId, expectedAgentId: request.AgentId, requireTestInstance: true);
             if (!start.Ok) throw new InvalidOperationException(start.Error ?? "Agent rejected start.");
             status = await WaitForAsync(id, request.AgentId, s => s.State == ManagedServerState.Running || s.LastError is not null && s.LastError != priorError,
                 TimeSpan.FromMinutes(8), cancellationToken, request.AccessKeyId) ?? throw new TimeoutException("Server did not become ready in eight minutes.");
@@ -188,7 +199,8 @@ public sealed class LumoraMcpTools(
 
             stage = "stop";
             testRuns.SetStage(operationId, stage);
-            var stop = await agents.CommandAsync(id, AgentMethods.Stop, [id], request.Actor, "stop after startup check", ct: cancellationToken, operationId: operationId);
+            await EnsureTestRunTargetAsync(request, cancellationToken);
+            var stop = await agents.CommandAsync(id, AgentMethods.Stop, [id], request.Actor, "stop after startup check", ct: cancellationToken, operationId: operationId, expectedAgentId: request.AgentId, requireTestInstance: true);
             if (!stop.Ok) throw new InvalidOperationException(stop.Error ?? "Server started but stop was rejected.");
             if (await WaitForAsync(id, request.AgentId, s => s.State == ManagedServerState.Stopped, TimeSpan.FromMinutes(2), cancellationToken, request.AccessKeyId) is null)
                 throw new TimeoutException("Server started but did not stop in two minutes.");
@@ -204,8 +216,9 @@ public sealed class LumoraMcpTools(
                 ? $"Startup check was cancelled during {failureStage}; cleanup was requested."
                 : $"Startup check failed during {failureStage} ({failureCategory}).";
             var current = connections.Status(id, request.AgentId);
-            if (current?.State is ManagedServerState.Running or ManagedServerState.Starting)
-                await agents.CommandAsync(id, AgentMethods.Stop, [id], request.Actor, "stop after failed startup check", timeout: TimeSpan.FromSeconds(30), ct: CancellationToken.None, operationId: operationId);
+            if ((current?.State is ManagedServerState.Running or ManagedServerState.Starting)
+                && await IsCurrentTestRunTargetAsync(request, CancellationToken.None))
+                await agents.CommandAsync(id, AgentMethods.Stop, [id], request.Actor, "stop after failed startup check", timeout: TimeSpan.FromSeconds(30), ct: CancellationToken.None, operationId: operationId, expectedAgentId: request.AgentId, requireTestInstance: true);
         }
         finally
         {
@@ -213,6 +226,21 @@ public sealed class LumoraMcpTools(
         }
 
         return new McpTestRunOutcome(operationId, id, buildId, revision, passed, failureStage, failureCategory, details);
+    }
+
+    private async Task EnsureTestRunTargetAsync(McpTestRunRequest request, CancellationToken ct)
+    {
+        if (!await IsCurrentTestRunTargetAsync(request, ct))
+            throw new InvalidOperationException("Test server configuration changed after the check was queued; no command was sent.");
+    }
+
+    private async Task<bool> IsCurrentTestRunTargetAsync(McpTestRunRequest request, CancellationToken ct)
+    {
+        var server = (await servers.ListAsync(ct)).FirstOrDefault(s => s.Id == request.ServerId);
+        return server is { IsEnabled: true, IsTestInstance: true, EulaAcceptedAt: not null, AgentId: not null, GameBuild: not null }
+            && server.AgentId.Value == request.AgentId
+            && server.GameBuild.Id == request.BuildId
+            && server.GameBuild.DraftRevision == request.DraftRevision;
     }
 
     private Guid? CurrentAccessKeyId => httpContextAccessor.HttpContext?.User.IsInRole(McpBearerAuthenticationHandler.Role) == true

@@ -1,8 +1,11 @@
 @page "/admin/deployments"
 @rendermode InteractiveServer
+@using System.Security.Claims
+@using Microsoft.AspNetCore.Components.Authorization
 @using Lumora.Auth.Web.Deployments
 @using Lumora.Auth.Web.Settings
 @inject DeploymentService DeploymentControl
+@inject AuthenticationStateProvider Authentication
 @inject SiteSettingsService Site
 @inject AdminAudit Audit
 
@@ -175,7 +178,9 @@
         confirmProduction = false;
         try
         {
-        var result = await DeploymentControl.DispatchAsync(target, imageDigest, null);
+        var user = (await Authentication.GetAuthenticationStateAsync()).User;
+        var actor = user.Identity?.Name ?? user.FindFirstValue(ClaimTypes.NameIdentifier);
+        var result = await DeploymentControl.DispatchAsync(target, imageDigest, actor);
         message = result.OperationId is { } operation ? $"{result.Message} Код операции: {operation:N}." : result.Message;
         if (result.Url is not null) message += " Открыть workflow: " + result.Url;
         messageIsError = !result.Ok;

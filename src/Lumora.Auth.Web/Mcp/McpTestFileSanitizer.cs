@@ -8,7 +8,13 @@ namespace Lumora.Auth.Web.Mcp;
 internal static partial class McpTestFileSanitizer
 {
     private const int MaxOutputCharacters = 12 * 1024;
+    private const int MaxInputCharacters = 1024 * 1024;
+    private const int MaxWhitelistJsonCharacters = 256 * 1024;
     private const int MaxLogLines = 120;
+    private const int MaxWhitelistEntries = 4096;
+    private const int MaxWhitelistNames = 2048;
+    private const int MaxWhitelistNameLength = 64;
+    private const string TruncatedMarker = "\n[output truncated]";
 
     private static readonly HashSet<string> SafeServerProperties = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -51,7 +57,7 @@ internal static partial class McpTestFileSanitizer
             && path.EndsWith(".txt", StringComparison.OrdinalIgnoreCase)
             && path.Length <= 180
             && path["crash-reports/".Length..].IndexOfAny(['/', '\\']) < 0
-            && !path.Contains("..", StringComparison.Ordinal))
+            && CrashReportNameRegex().IsMatch(path["crash-reports/".Length..]))
         {
             kind = "crash";
             path = "crash-reports/" + path["crash-reports/".Length..];
@@ -62,6 +68,9 @@ internal static partial class McpTestFileSanitizer
 
     public static string Sanitize(string kind, string content, string? whitelistJson, string? hostname)
     {
+        var inputWasTruncated = content.Length > MaxInputCharacters;
+        if (inputWasTruncated)
+            content = content[..MaxInputCharacters];
         var result = kind switch
         {
             "properties" => SanitizeProperties(content),
@@ -70,7 +79,12 @@ internal static partial class McpTestFileSanitizer
             "crash" => SanitizeCrash(content, whitelistJson, hostname),
             _ => string.Empty,
         };
-        return result.Length <= MaxOutputCharacters ? result : result[^MaxOutputCharacters..];
+        if (inputWasTruncated)
+            result += "\n[input truncated before sanitization]";
+        if (result.Length <= MaxOutputCharacters)
+            return result;
+        var contentLimit = MaxOutputCharacters - TruncatedMarker.Length;
+        return result[^contentLimit..] + TruncatedMarker;
     }
 
     private static string SanitizeProperties(string content)
@@ -120,14 +134,33 @@ internal static partial class McpTestFileSanitizer
     {
         var lines = content.Split('\n')
             .Where(line => !ContainsPlayerActivity(line))
+            .Where(line => !IsCrashPlayerDetail(line))
             .TakeLast(MaxLogLines);
         return SanitizeLines(lines, whitelistJson, hostname);
     }
 
+    private static bool IsCrashPlayerDetail(string line) =>
+        line.Contains("Entity Name:", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("Entity's Display Name:", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("Player Name:", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("Player UUID:", StringComparison.OrdinalIgnoreCase);
+
     private static string SanitizeLines(IEnumerable<string> lines, string? whitelistJson, string? hostname)
     {
+        if (string.IsNullOrWhiteSpace(hostname))
+            return "Diagnostic output omitted because the test agent hostname is unavailable for safe redaction.";
         var playerNames = ReadWhitelistNames(whitelistJson);
-        return string.Join('\n', lines.Select(line => Redact(line, playerNames, hostname)));
+        if (playerNames is null)
+            return "Diagnostic output omitted because the test whitelist cannot be safely redacted.";
+        Regex? playerNameRegex = null;
+        if (playerNames.Count > 0)
+        {
+            var alternatives = string.Join("|", playerNames.Select(Regex.Escape));
+            playerNameRegex = new Regex(@"\b(?:" + alternatives + @")\b",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking,
+                TimeSpan.FromMilliseconds(250));
+        }
+        return string.Join('\n', lines.Select(line => Redact(line, playerNameRegex, hostname)));
     }
 
     private static bool IsDiagnosticLine(string line) =>
@@ -142,14 +175,18 @@ internal static partial class McpTestFileSanitizer
         || line.Contains(" left the game", StringComparison.OrdinalIgnoreCase)
         || line.Contains("logged in with entity id", StringComparison.OrdinalIgnoreCase)
         || line.Contains("UUID of player", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("failed to verify username", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("disconnecting player", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("lost connection:", StringComparison.OrdinalIgnoreCase)
+        || line.Contains("GameProfile", StringComparison.OrdinalIgnoreCase)
         || Regex.IsMatch(line, @"\]\s*<[^>]{1,32}>\s", RegexOptions.CultureInvariant);
 
-    private static string Redact(string line, IReadOnlyList<string> playerNames, string? hostname)
+    private static string Redact(string line, Regex? playerNameRegex, string? hostname)
     {
         if (!string.IsNullOrWhiteSpace(hostname))
             line = line.Replace(hostname, "[host]", StringComparison.OrdinalIgnoreCase);
-        foreach (var name in playerNames)
-            line = Regex.Replace(line, $@"(?<![\w]){Regex.Escape(name)}(?![\w])", "[player]", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+        if (playerNameRegex is not null)
+            line = playerNameRegex.Replace(line, "[player]");
         line = EmailRegex().Replace(line, "[email]");
         line = Ipv4Regex().Replace(line, "[ip]");
         line = Ipv6Regex().Replace(line, match =>
@@ -157,34 +194,49 @@ internal static partial class McpTestFileSanitizer
                 ? "[ip]"
                 : match.Value);
         line = UuidRegex().Replace(line, "[uuid]");
-        line = SecretRegex().Replace(line, "$1=[redacted]");
         line = BearerRegex().Replace(line, "Bearer [redacted]");
+        line = SecretRegex().Replace(line, "$1$2\"[redacted]\"");
+        line = JwtRegex().Replace(line, "[jwt-redacted]");
         line = LumoraKeyRegex().Replace(line, "[redacted-key]");
         line = WindowsUserPathRegex().Replace(line, @"C:\Users\[redacted]");
         line = LinuxHomePathRegex().Replace(line, "/home/[redacted]");
         return line.Length > 500 ? line[..500] : line;
     }
 
-    private static IReadOnlyList<string> ReadWhitelistNames(string? whitelistJson)
+    private static IReadOnlyList<string>? ReadWhitelistNames(string? whitelistJson)
     {
-        if (string.IsNullOrWhiteSpace(whitelistJson))
-            return [];
+        if (whitelistJson is null)
+            return null;
+        if (string.IsNullOrWhiteSpace(whitelistJson) || whitelistJson.Length > MaxWhitelistJsonCharacters)
+            return null;
         try
         {
             using var document = JsonDocument.Parse(whitelistJson);
-            return document.RootElement.ValueKind == JsonValueKind.Array
-                ? document.RootElement.EnumerateArray()
-                    .Where(item => item.ValueKind == JsonValueKind.Object && item.TryGetProperty("name", out _))
-                    .Select(item => item.GetProperty("name").GetString())
-                    .Where(name => !string.IsNullOrWhiteSpace(name))
-                    .Select(name => name!)
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .ToArray()
-                : [];
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+                return null;
+
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var entries = 0;
+            foreach (var item in document.RootElement.EnumerateArray())
+            {
+                if (++entries > MaxWhitelistEntries)
+                    return null;
+                if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("name", out var value))
+                    return null;
+                if (value.ValueKind != JsonValueKind.String)
+                    return null;
+                var name = value.GetString();
+                if (string.IsNullOrWhiteSpace(name) || name.Length > MaxWhitelistNameLength)
+                    return null;
+                names.Add(name);
+                if (names.Count > MaxWhitelistNames)
+                    return null;
+            }
+            return names.ToArray();
         }
         catch (JsonException)
         {
-            return [];
+            return null;
         }
     }
 
@@ -200,8 +252,11 @@ internal static partial class McpTestFileSanitizer
     [GeneratedRegex(@"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UuidRegex();
 
-    [GeneratedRegex(@"(?i)\b(password|passwd|token|secret|api[_-]?key|rcon\.password|authorization|credential)(\s*[=:]\s*)[^\s,;]+", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("""(?i)\b(password|passwd|(?:access|refresh|id|session|auth)[_-]?token|token|(?:client|shared)[_-]?secret|secret|api[_-]?key|rcon\.password|authorization|credential)\b(["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)""", RegexOptions.CultureInvariant)]
     private static partial Regex SecretRegex();
+
+    [GeneratedRegex(@"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b", RegexOptions.CultureInvariant)]
+    private static partial Regex JwtRegex();
 
     [GeneratedRegex(@"(?i)\bBearer\s+[^\s,;]+", RegexOptions.CultureInvariant)]
     private static partial Regex BearerRegex();
@@ -214,4 +269,7 @@ internal static partial class McpTestFileSanitizer
 
     [GeneratedRegex(@"/(?:home|Users)/[^/\s]+", RegexOptions.CultureInvariant)]
     private static partial Regex LinuxHomePathRegex();
+
+    [GeneratedRegex(@"(?i)^crash-\d{4}-\d{2}-\d{2}_\d{2}\.\d{2}\.\d{2}-server\.txt$", RegexOptions.CultureInvariant)]
+    private static partial Regex CrashReportNameRegex();
 }

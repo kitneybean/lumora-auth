@@ -111,18 +111,26 @@ public class LauncherApiTests(LumoraAppFactory app)
             });
         });
 
+        using var privateServerListResponse = await allowedClient.GetAsync("/api/launcher/servers");
+        Assert.Contains("private", privateServerListResponse.Headers.CacheControl?.ToString() ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no-store", privateServerListResponse.Headers.CacheControl?.ToString() ?? string.Empty, StringComparison.OrdinalIgnoreCase);
         var allowedServers = await ServersAsync(allowedClient);
         Assert.Contains(allowedServers, s => s.Name == "Private test server");
         Assert.DoesNotContain(await ServersAsync(deniedClient), s => s.Name == "Private test server");
 
+        using var privateManifestResponse = await allowedClient.GetAsync($"/api/launcher/builds/{buildId}/manifest");
+        Assert.Contains("private", privateManifestResponse.Headers.CacheControl?.ToString() ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no-store", privateManifestResponse.Headers.CacheControl?.ToString() ?? string.Empty, StringComparison.OrdinalIgnoreCase);
         var allowedManifest = await ManifestAsync(allowedClient, buildId);
         Assert.Contains(allowedManifest.Files, file => file.Sha1 == draftFile.Sha1);
         Assert.Contains(allowedManifest.Servers, server => server.Name == "Private test server");
         Assert.Equal(HttpStatusCode.NotFound,
             (await deniedClient.GetAsync($"/api/launcher/builds/{buildId}/manifest")).StatusCode);
 
-        Assert.Equal("draft-only", Encoding.UTF8.GetString(
-            await allowedClient.GetByteArrayAsync($"/api/launcher/files/{draftFile.Sha1}")));
+        using var privateFileResponse = await allowedClient.GetAsync($"/api/launcher/files/{draftFile.Sha1}");
+        Assert.Contains("private", privateFileResponse.Headers.CacheControl?.ToString() ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Contains("no-store", privateFileResponse.Headers.CacheControl?.ToString() ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("draft-only", Encoding.UTF8.GetString(await privateFileResponse.Content.ReadAsByteArrayAsync()));
         Assert.Equal(HttpStatusCode.NotFound,
             (await deniedClient.GetAsync($"/api/launcher/files/{draftFile.Sha1}")).StatusCode);
     }

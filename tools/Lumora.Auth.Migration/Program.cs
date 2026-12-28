@@ -8,6 +8,7 @@ using Lumora.Auth.Data;
 using Microsoft.AspNetCore.Identity;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Storage;
+using Microsoft.Extensions.DependencyInjection;
 
 const string Usage = "Usage: lumora-auth-migration export --archive <path> [--data-path <path>]\n" +
                      "       lumora-auth-migration import --archive <path> [--dry-run | --confirm <token>] [--data-path <path>]\n" +
@@ -28,11 +29,18 @@ try
     if (string.IsNullOrWhiteSpace(connection)) throw new ArgumentException("Set ConnectionStrings__Lumora to the source or target PostgreSQL connection string.");
 
     var password = ReadPassword(command == "export");
-    var options = new DbContextOptionsBuilder<LumoraDbContext>().UseNpgsql(connection).Options;
-    await using var db = new LumoraDbContext(options);
+    var services = new ServiceCollection();
+    services.AddDbContext<LumoraDbContext>(options => options.UseNpgsql(connection));
+    services.AddIdentityCore<ApplicationUser>(options => options.Stores.SchemaVersion = IdentitySchemaVersions.Version3)
+        .AddRoles<IdentityRole>()
+        .AddEntityFrameworkStores<LumoraDbContext>();
+    await using var provider = services.BuildServiceProvider();
+    await using var db = provider.GetRequiredService<LumoraDbContext>();
     await RequireCurrentSchemaAsync(db);
     var paths = Path.GetFullPath(dataPath);
+    EnsureNoReparsePointAncestors(paths);
     Directory.CreateDirectory(paths);
+    EnsureNoReparsePointAncestors(paths);
     var service = new MigrationArchive(db, paths);
 
     if (command == "export")
@@ -105,13 +113,69 @@ static async Task RequireCurrentSchemaAsync(LumoraDbContext db)
         throw new InvalidOperationException($"Database schema is not current (latest={latest}, applied={applied ?? "none"}). Apply app migrations before export/import.");
 }
 
+static void EnsureNoReparsePointAncestors(string path)
+{
+    var current = new DirectoryInfo(Path.GetFullPath(path));
+    while (current is not null)
+    {
+        try
+        {
+            if ((File.GetAttributes(current.FullName) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidDataException($"Migration data path contains a symbolic link or reparse point: {current.FullName}");
+        }
+        catch (FileNotFoundException)
+        {
+            // Check existing parents when the final directory does not exist yet.
+        }
+        catch (DirectoryNotFoundException)
+        {
+            // Check existing parents when one of the path segments is not created yet.
+        }
+        current = current.Parent;
+    }
+}
+
 sealed class MigrationArchive(LumoraDbContext db, string dataPath)
 {
     private const int FormatVersion = 1;
     private const long MaxArchiveBytes = 2L * 1024 * 1024 * 1024;
     private const long MaxJsonEntryBytes = 512L * 1024 * 1024;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { WriteIndented = false };
-    private string TexturePath(string hash) => Path.Combine(dataPath, "textures", hash + ".png");
+    private string TexturePath(string hash)
+    {
+        if (hash.Length != 64 || hash.Any(c => !Uri.IsHexDigit(c)))
+            throw new InvalidDataException("Database contains an invalid texture hash.");
+        var directory = Path.Combine(dataPath, "textures");
+        var path = Path.Combine(directory, hash + ".png");
+        EnsureNoReparsePoints(path);
+        return path;
+    }
+
+    private static void EnsureNoReparsePoints(string path)
+    {
+        var current = Path.GetFullPath(path);
+        while (true)
+        {
+            try
+            {
+                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
+                    throw new InvalidDataException($"Migration data path contains a symbolic link or reparse point: {current}");
+            }
+            catch (FileNotFoundException)
+            {
+                // Continue upward to validate existing parents of a not-yet-created texture.
+            }
+            catch (DirectoryNotFoundException)
+            {
+                // Continue upward to validate existing parents of a not-yet-created texture.
+            }
+
+            var parent = Directory.GetParent(current);
+            if (parent is null)
+                return;
+            current = parent.FullName;
+        }
+    }
 
     public async Task ExportAsync(string archivePath, string password)
     {
@@ -121,18 +185,15 @@ sealed class MigrationArchive(LumoraDbContext db, string dataPath)
             await using var snapshotTransaction = await db.Database.BeginTransactionAsync(IsolationLevel.RepeatableRead);
             var snapshot = await ReadSnapshotAsync();
             await snapshotTransaction.CommitAsync();
-            await using (var file = new FileStream(temp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
+            await using (var file = CreatePrivateFile(temp, FileAccess.ReadWrite))
             using (var zip = new ZipArchive(file, ZipArchiveMode.Create, leaveOpen: true))
             {
-                RestrictUnixPermissions(temp);
                 var contentHashes = new Dictionary<string, string>(StringComparer.Ordinal);
                 foreach (var texture in snapshot.Textures)
                 {
                     var pngPath = TexturePath(texture.Hash);
                     if (!File.Exists(pngPath)) throw new FileNotFoundException($"Texture file is missing for hash {texture.Hash}.");
-                    if (new FileInfo(pngPath).Length > TextureImages.MaxUploadBytes)
-                        throw new InvalidDataException($"Texture file exceeds the allowed size for hash {texture.Hash}.");
-                    var bytes = await File.ReadAllBytesAsync(pngPath);
+                    var bytes = await ReadTextureFileAsync(pngPath, texture.Hash);
                     var checkedImage = TextureImages.Process(bytes, texture.Type);
                     if (checkedImage.Hash != texture.Hash || checkedImage.Width != texture.Width || checkedImage.Height != texture.Height)
                         throw new InvalidDataException($"Texture metadata does not match file for hash {texture.Hash}.");
@@ -315,15 +376,15 @@ sealed class MigrationArchive(LumoraDbContext db, string dataPath)
                 Directory.CreateDirectory(Path.GetDirectoryName(target)!);
                 if (File.Exists(target))
                 {
-                    var existing = TextureImages.Process(await File.ReadAllBytesAsync(target), texture.Type);
+                    var existing = TextureImages.Process(await ReadTextureFileAsync(target, texture.Hash), texture.Type);
                     if (existing.Hash != texture.Hash) throw new InvalidDataException($"Existing texture file does not match {texture.Hash}.");
                 }
                 else
                 {
                     var stage = Path.Combine(dataPath, "tmp", "texture-import-" + Guid.NewGuid().ToString("N") + ".tmp");
-                    await File.WriteAllBytesAsync(stage, image.Png);
                     staged.Add(stage);
-                    RestrictUnixPermissions(stage);
+                    await using (var stagedTexture = CreatePrivateFile(stage, FileAccess.Write))
+                        await stagedTexture.WriteAsync(image.Png);
                     File.Move(stage, target);
                     staged.Remove(stage);
                     written.Add(target);
@@ -421,7 +482,14 @@ sealed class MigrationArchive(LumoraDbContext db, string dataPath)
     private string TempFile()
     {
         var tempDirectory = Path.Combine(dataPath, "tmp");
-        Directory.CreateDirectory(tempDirectory);
+        EnsureNoReparsePoints(tempDirectory);
+        if (OperatingSystem.IsWindows())
+            Directory.CreateDirectory(tempDirectory);
+        else
+            Directory.CreateDirectory(tempDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        EnsureNoReparsePoints(tempDirectory);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(tempDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         return Path.Combine(tempDirectory, "lumora-export-" + Guid.NewGuid().ToString("N") + ".tmp");
     }
     private static void DeleteTemp(string path)
@@ -430,9 +498,12 @@ sealed class MigrationArchive(LumoraDbContext db, string dataPath)
         try { File.Delete(path); }
         catch (Exception e) { throw new IOException($"Could not remove sensitive temporary file {path}.", e); }
     }
-    private static void RestrictUnixPermissions(string path)
+    private static FileStream CreatePrivateFile(string path, FileAccess access)
     {
-        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+        var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = access, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows())
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        return new FileStream(path, options);
     }
 
     private static async Task WriteJsonAsync<T>(ZipArchive zip, string name, T value)
@@ -446,18 +517,120 @@ sealed class MigrationArchive(LumoraDbContext db, string dataPath)
     {
         var entry = zip.GetEntry(name) ?? throw new InvalidDataException($"Archive is missing {name}.");
         if (entry.Length > MaxJsonEntryBytes) throw new InvalidDataException($"Archive entry {name} exceeds the 512 MiB limit.");
-        await using var stream = entry.Open();
-        return await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions) ?? throw new InvalidDataException($"Archive entry {name} is empty.");
+        await using var stream = new LimitedEntryReadStream(entry.Open(), MaxJsonEntryBytes, entry.Length);
+        var value = await JsonSerializer.DeserializeAsync<T>(stream, JsonOptions)
+            ?? throw new InvalidDataException($"Archive entry {name} is empty.");
+        await stream.DrainAsync();
+        return value;
     }
 
     private static async Task<byte[]> ReadEntryBytesAsync(ZipArchiveEntry entry, int maxBytes)
     {
+        if (maxBytes < 0) throw new ArgumentOutOfRangeException(nameof(maxBytes));
         if (entry.Length > maxBytes) throw new InvalidDataException($"Archive entry {entry.FullName} exceeds the texture limit.");
         await using var stream = entry.Open();
-        using var output = new MemoryStream((int)entry.Length);
-        await stream.CopyToAsync(output);
-        if (output.Length > maxBytes) throw new InvalidDataException($"Archive entry {entry.FullName} expands beyond the texture limit.");
+        using var output = new MemoryStream((int)Math.Min(entry.Length, maxBytes));
+        var buffer = new byte[32 * 1024];
+        int read;
+        while ((read = await stream.ReadAsync(buffer)) > 0)
+        {
+            if (read > maxBytes - output.Length)
+                throw new InvalidDataException($"Archive entry {entry.FullName} expands beyond the texture limit.");
+            await output.WriteAsync(buffer.AsMemory(0, read));
+        }
         return output.ToArray();
+    }
+
+    private static async Task<byte[]> ReadTextureFileAsync(string path, string hash)
+    {
+        EnsureNoReparsePoints(path);
+        await using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 32 * 1024,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        using var output = new MemoryStream((int)Math.Min(input.Length, TextureImages.MaxUploadBytes));
+        var buffer = new byte[32 * 1024];
+        int read;
+        while ((read = await input.ReadAsync(buffer)) > 0)
+        {
+            if (read > TextureImages.MaxUploadBytes - output.Length)
+                throw new InvalidDataException($"Texture file exceeds the allowed size for hash {hash}.");
+            await output.WriteAsync(buffer.AsMemory(0, read));
+        }
+        return output.ToArray();
+    }
+
+    private sealed class LimitedEntryReadStream(Stream inner, long maximumBytes, long declaredLength) : Stream
+    {
+        private long _read;
+        private bool _endChecked;
+
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => declaredLength;
+        public override long Position { get => _read; set => throw new NotSupportedException(); }
+
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (count == 0) return 0;
+            var allowed = (int)Math.Min(count, maximumBytes - _read + 1);
+            return RecordRead(inner.Read(buffer, offset, allowed));
+        }
+
+        public override int Read(Span<byte> buffer)
+        {
+            if (buffer.Length == 0) return 0;
+            var allowed = (int)Math.Min(buffer.Length, maximumBytes - _read + 1);
+            return RecordRead(inner.Read(buffer[..allowed]));
+        }
+
+        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (buffer.Length == 0) return 0;
+            var allowed = (int)Math.Min(buffer.Length, maximumBytes - _read + 1);
+            return RecordRead(await inner.ReadAsync(buffer[..allowed], cancellationToken));
+        }
+
+        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            ReadCompatAsync(buffer, offset, count, cancellationToken);
+
+        private async Task<int> ReadCompatAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            await ReadAsync(buffer.AsMemory(offset, count), cancellationToken);
+
+        private int RecordRead(int count)
+        {
+            if (count == 0)
+            {
+                if (!_endChecked && _read != declaredLength)
+                    throw new InvalidDataException("ZIP entry length does not match the bytes actually decompressed.");
+                _endChecked = true;
+                return 0;
+            }
+            if (count > maximumBytes - _read)
+                throw new InvalidDataException("ZIP entry expands beyond the JSON size limit.");
+            _read += count;
+            return count;
+        }
+
+        internal async Task DrainAsync()
+        {
+            var buffer = new byte[8192];
+            while (await ReadAsync(buffer.AsMemory()) != 0) { }
+        }
+
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) inner.Dispose();
+            base.Dispose(disposing);
+        }
+        public override async ValueTask DisposeAsync()
+        {
+            await inner.DisposeAsync();
+            GC.SuppressFinalize(this);
+        }
     }
 
     private static async Task EncryptFileAsync(string source, string target, string password)
@@ -474,8 +647,7 @@ sealed class MigrationArchive(LumoraDbContext db, string dataPath)
         try
         {
             await using var input = File.OpenRead(source);
-            await using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            RestrictUnixPermissions(target);
+            await using var output = CreatePrivateFile(target, FileAccess.Write);
             using var hmac = new HMACSHA256(keys[32..]);
             hmac.TransformBlock(header, 0, header.Length, header, 0);
             await output.WriteAsync(header);
@@ -521,8 +693,7 @@ sealed class MigrationArchive(LumoraDbContext db, string dataPath)
             input.Position = 40;
             await using var bounded = new BoundedReadStream(input, payloadLength);
             using var aes = Aes.Create(); aes.KeySize = 256; aes.Mode = CipherMode.CBC; aes.Padding = PaddingMode.PKCS7; aes.Key = keys[..32]; aes.IV = iv;
-            await using var output = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-            RestrictUnixPermissions(target);
+            await using var output = CreatePrivateFile(target, FileAccess.Write);
             using (var decrypt = new CryptoStream(bounded, aes.CreateDecryptor(), CryptoStreamMode.Read, leaveOpen: true))
                 await decrypt.CopyToAsync(output);
         }

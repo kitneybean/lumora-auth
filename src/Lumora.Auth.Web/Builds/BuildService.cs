@@ -144,7 +144,8 @@ public sealed class BuildService(
 
     /// <summary>Stores a single file under <paramref name="path"/> (replacing an existing one).</summary>
     public async Task<AddResult> AddFileAsync(
-        Guid buildId, string path, Stream content, CancellationToken ct = default, IProgress<long>? progress = null, Guid? operationId = null)
+        Guid buildId, string path, Stream content, CancellationToken ct = default, IProgress<long>? progress = null,
+        Guid? operationId = null, long? expectedBytes = null)
     {
         operationId ??= Guid.NewGuid();
         using var operationScope = logger.BeginScope(new Dictionary<string, object> { ["OperationId"] = operationId.Value });
@@ -152,8 +153,13 @@ public sealed class BuildService(
         var normalized = BuildPath.Normalize(path);
         if (normalized is null)
             return new AddResult(0, 0, [path]);
-        var (sha1, size) = await store.SaveAsync(content, ct, progress: progress);
         await using var db = await dbFactory.CreateDbContextAsync(ct);
+        var otherPaths = await db.BuildFiles.AsNoTracking().Where(file => file.GameBuildId == buildId)
+            .Select(file => file.Path).ToListAsync(ct);
+        BuildPath.ValidateUniqueFileTree(otherPaths.Where(existing => !string.Equals(existing, normalized, StringComparison.Ordinal))
+            .Append(normalized));
+        var (sha1, size) = await store.SaveAsync(content, ct, maxBytes: MaxImportEntryBytes,
+            progress: progress, expectedBytes: expectedBytes);
         var added = await UpsertAsync(db, buildId, normalized, sha1, size, ct);
         await TouchAsync(db, buildId, ct);
         return added ? new AddResult(1, 0, []) : new AddResult(0, 1, []);
@@ -292,17 +298,11 @@ public sealed class BuildService(
         IReadOnlyList<(ZipArchiveEntry Entry, string Path, FileSide? Side)> entries,
         IReadOnlyList<MrpackFile>? downloads)
     {
-        var paths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var (_, rawPath, _) in entries)
-            Add(BuildPath.Normalize(rawPath));
-        foreach (var file in downloads ?? [])
-            Add(BuildPath.Normalize(file.Path));
-
-        void Add(string? path)
-        {
-            if (path is not null && !paths.Add(path))
-                throw new InvalidDataException($"Import contains duplicate file path (case-insensitive): '{path}'.");
-        }
+        var paths = entries.Select(entry => BuildPath.Normalize(entry.Path))
+            .Concat((downloads ?? []).Select(file => BuildPath.Normalize(file.Path)))
+            .Where(path => path is not null)
+            .ToArray();
+        BuildPath.ValidateUniqueFileTree(paths);
     }
 
     private static void AddOverrides(List<ZipArchiveEntry> entries, string prefix, FileSide? side, List<(ZipArchiveEntry, string, FileSide?)> target)
@@ -511,20 +511,26 @@ public sealed class BuildService(
     /// What a game server needs from the build: files for both sides and server-only files (optional mods that are
     /// off by default stay out). URLs, server id and authlib-injector are filled in per request.
     /// </summary>
-    public static ServerManifestDto ServerManifestOf(GameBuild build, int? revision = null) => new(
-        Guid.Empty, build.Id, build.Name, revision ?? build.Revision, build.MinecraftVersion, build.Loader, build.LoaderVersion,
-        build.JavaMajorVersion, build.JvmArguments,
-        build.Files.Where(f => f.Side != FileSide.Client && f.Mode != FileInstallMode.OptionalOff).OrderBy(f => f.Path)
-            .Select(f => new BuildFileDto(f.Path, f.Sha1, f.Size, "", FileInstallMode.Required, f.DisplayName)).ToList(),
-        build.SyncRules.Select(r => new SyncRuleDto(r.Path, r.Policy)).ToList(),
-        null, "");
+    public static ServerManifestDto ServerManifestOf(GameBuild build, int? revision = null)
+    {
+        var files = build.Files.Where(f => f.Side != FileSide.Client && f.Mode != FileInstallMode.OptionalOff)
+            .OrderBy(f => f.Path)
+            .Select(f => new BuildFileDto(f.Path, f.Sha1, f.Size, "", FileInstallMode.Required, f.DisplayName)).ToList();
+        BuildPath.ValidateUniqueFileTree(files.Select(file => file.Path));
+        return new ServerManifestDto(Guid.Empty, build.Id, build.Name, revision ?? build.Revision,
+            build.MinecraftVersion, build.Loader, build.LoaderVersion, build.JavaMajorVersion, build.JvmArguments,
+            files, build.SyncRules.Select(r => new SyncRuleDto(r.Path, r.Policy)).ToList(), null, "");
+    }
 
-    public static BuildManifestDto ClientManifestOf(GameBuild build, int? revision = null) => new(
-        build.Id, build.Name, revision ?? build.Revision, build.MinecraftVersion, build.Loader, build.LoaderVersion,
-        build.JavaMajorVersion, build.RecommendedMemoryMb, build.JvmArguments,
-        build.Files.Where(f => f.Side != FileSide.Server).OrderBy(f => f.Path)
-            .Select(f => new BuildFileDto(f.Path, f.Sha1, f.Size, "", f.Mode, f.DisplayName)).ToList(),
-        build.SyncRules.Select(r => new SyncRuleDto(r.Path, r.Policy)).ToList(), []);
+    public static BuildManifestDto ClientManifestOf(GameBuild build, int? revision = null)
+    {
+        var files = build.Files.Where(f => f.Side != FileSide.Server).OrderBy(f => f.Path)
+            .Select(f => new BuildFileDto(f.Path, f.Sha1, f.Size, "", f.Mode, f.DisplayName)).ToList();
+        BuildPath.ValidateUniqueFileTree(files.Select(file => file.Path));
+        return new BuildManifestDto(build.Id, build.Name, revision ?? build.Revision, build.MinecraftVersion,
+            build.Loader, build.LoaderVersion, build.JavaMajorVersion, build.RecommendedMemoryMb, build.JvmArguments,
+            files, build.SyncRules.Select(r => new SyncRuleDto(r.Path, r.Policy)).ToList(), []);
+    }
 
     /// <summary>Hides the build (and its servers) from launchers.</summary>
     public async Task UnpublishAsync(Guid buildId, CancellationToken ct = default)

@@ -24,7 +24,9 @@ public static class AgentEndpoints
         services.AddAuthentication()
             .AddScheme<Microsoft.AspNetCore.Authentication.AuthenticationSchemeOptions, AgentAuthenticationHandler>(AgentAuthenticationHandler.SchemeName, null);
         services.AddSingleton<AgentConnectionManager>();
-        services.AddSingleton<TestInstallCoordinator>();
+        services.AddSingleton(provider => new TestInstallCoordinator(
+            provider.GetRequiredService<IConfiguration>().GetConnectionString("Lumora")
+            ?? throw new InvalidOperationException("Lumora connection string is required for test-install coordination.")));
         services.AddSingleton<AgentService>();
         services.AddSingleton<AgentReleaseService>();
         services.AddHttpClient(nameof(AgentReleaseService), client =>

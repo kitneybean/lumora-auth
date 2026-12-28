@@ -11,6 +11,14 @@ public sealed class LumoraOptions
     /// <summary>Public base URL of this site, used to build texture and file links.</summary>
     public string PublicUrl { get; set; } = "https://localhost:7443";
 
+    /// <summary>Public server support page for players who cannot receive a recovery e-mail.</summary>
+    public string? AccountSupportUrl { get; set; }
+
+    public Uri? PublicAccountSupportUri =>
+        Uri.TryCreate(AccountSupportUrl, UriKind.Absolute, out var uri)
+        && uri.Scheme == Uri.UriSchemeHttps && uri.Host.Length > 0 && uri.UserInfo.Length == 0
+            ? uri : null;
+
     /// <summary>Folder for the RSA key, textures and build files.</summary>
     public string DataPath { get; set; } = "data";
 

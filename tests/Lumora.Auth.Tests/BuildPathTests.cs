@@ -21,11 +21,27 @@ public class BuildPathTests
     [InlineData("saves/world/level.dat")]
     [InlineData("servers.dat")]
     [InlineData("mods/a?.jar")]
+    [InlineData("mods/CON")]
+    [InlineData("mods/nul.txt")]
+    [InlineData("mods/CONIN$.log")]
+    [InlineData("mods/COM1")]
+    [InlineData("mods/LPT³.txt")]
+    [InlineData("config/trailing-dot.")]
     public void Rejects_unsafe_or_reserved_paths(string input) => Assert.Null(BuildPath.Normalize(input));
 
     [Fact]
     public void Combine_uses_only_the_file_name() =>
         Assert.Equal("mods/x.jar", BuildPath.Combine("mods", @"C:\Users\me\Downloads\x.jar"));
+
+    [Theory]
+    [InlineData("mods/a.jar", "mods/a.jar/nested.dat")]
+    [InlineData("mods/A.jar", "mods/a.jar")]
+    public void Rejects_duplicate_or_file_directory_colliding_install_paths(string first, string second) =>
+        Assert.Throws<InvalidDataException>(() => BuildPath.ValidateUniqueFileTree([first, second]));
+
+    [Fact]
+    public void Accepts_non_colliding_install_paths() =>
+        BuildPath.ValidateUniqueFileTree(["mods/a.jar", "config/a.toml", "mods/b.jar"]);
 
     [Theory]
     [InlineData("1.21.1", "21.1.")]

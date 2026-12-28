@@ -61,6 +61,30 @@ public sealed class BuildFileStoreTests
         }
     }
 
+    [Theory]
+    [InlineData(3, 4)]
+    [InlineData(5, 4)]
+    public async Task SaveAsync_rejects_streams_that_do_not_match_the_declared_upload_size(long actualBytes, long expectedBytes)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "lumora-build-store-size-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var paths = new LumoraPaths(Options.Create(new LumoraOptions { DataPath = root }), new TestHostEnvironment(root));
+            var store = new BuildFileStore(paths);
+
+            await Assert.ThrowsAsync<InvalidDataException>(() => store.SaveAsync(
+                new RepeatingByteStream(actualBytes), maxBytes: 10, expectedBytes: expectedBytes));
+
+            Assert.Empty(Directory.EnumerateFiles(paths.Temp));
+            Assert.False(Directory.Exists(paths.Files));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task SaveAsync_removes_partial_file_when_stream_is_cancelled()
     {
@@ -78,6 +102,62 @@ public sealed class BuildFileStoreTests
 
             Assert.Empty(Directory.EnumerateFiles(paths.Temp));
             Assert.False(Directory.Exists(paths.Files));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task SaveAsync_repairs_a_corrupted_blob_when_the_same_content_is_uploaded_again()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "lumora-build-store-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var paths = new LumoraPaths(Options.Create(new LumoraOptions { DataPath = root }), new TestHostEnvironment(root));
+            var store = new BuildFileStore(paths);
+            var payload = "correct build artifact"u8.ToArray();
+            var (sha1, size) = await store.SaveAsync(new MemoryStream(payload));
+            var path = store.PathOf(sha1);
+            await File.WriteAllTextAsync(path, "corrupted");
+
+            var repaired = await store.SaveAsync(new MemoryStream(payload));
+
+            Assert.Equal((sha1, (long)payload.Length), repaired);
+            Assert.Equal(payload, await File.ReadAllBytesAsync(path));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Exists_rejects_a_symbolic_link_instead_of_serving_its_target()
+    {
+        if (OperatingSystem.IsWindows())
+            return; // Creating symbolic links may require elevated privileges on Windows.
+
+        var root = Path.Combine(Path.GetTempPath(), "lumora-build-store-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var paths = new LumoraPaths(Options.Create(new LumoraOptions { DataPath = root }), new TestHostEnvironment(root));
+            var store = new BuildFileStore(paths);
+            const string hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            var path = store.PathOf(hash);
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            var outside = Path.Combine(root, "outside.bin");
+            File.WriteAllText(outside, "not a content-addressed build file");
+            try { File.CreateSymbolicLink(path, outside); }
+            catch (Exception ex) when (ex is UnauthorizedAccessException or PlatformNotSupportedException or IOException)
+            {
+                return;
+            }
+
+            Assert.False(store.Exists(hash));
         }
         finally
         {

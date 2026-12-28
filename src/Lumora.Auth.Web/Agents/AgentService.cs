@@ -213,11 +213,11 @@ public sealed partial class AgentService(
             return Reject("Версия больше не является последним стабильным релизом. Обновите страницу агентов.");
         if (!connections.IsOnline(agentId))
             return Reject("Агент не в сети.");
-        if (AgentReleaseService.IsLinux(agent.Os)
+        if (agent.Os?.Contains("linux", StringComparison.OrdinalIgnoreCase) == true
             && !AgentReleaseService.IsValidServiceName(connections.Session(agentId)?.Machine?.ServiceName))
             return Reject("Сначала подключите адресный updater для этой systemd-службы агента.");
         var isWindows = agent.Os?.Contains("windows", StringComparison.OrdinalIgnoreCase) == true;
-        var isLinux = AgentReleaseService.IsLinux(agent.Os);
+        var isLinux = agent.Os?.Contains("linux", StringComparison.OrdinalIgnoreCase) == true;
         if (!isLinux && !isWindows)
             return Reject("Удалённое обновление для этой операционной системы не поддерживается.");
         if (AgentReleaseService.CompatibleAsset(agent.Os, latest) is null)
@@ -399,7 +399,8 @@ public sealed partial class AgentService(
 
     /// <summary>Runs a command on the server's agent and writes it to the security journal.</summary>
     public async Task<AgentResult> CommandAsync(Guid serverId, string method, object?[] args, string? actor, string? details = null,
-        TimeSpan? timeout = null, CancellationToken ct = default, Guid? operationId = null)
+        TimeSpan? timeout = null, CancellationToken ct = default, Guid? operationId = null,
+        Guid? expectedAgentId = null, bool requireTestInstance = false)
     {
         operationId ??= Guid.NewGuid();
         using var operationScope = logger.BeginScope(new Dictionary<string, object> { ["OperationId"] = operationId.Value });
@@ -407,10 +408,15 @@ public sealed partial class AgentService(
         AgentResult result;
         if (agentId is null)
             result = AgentResult.Fail("Сервер не привязан к агенту.");
+        else if (expectedAgentId is { } expected && agentId != expected)
+            result = AgentResult.Fail("Агент тестового сервера изменился; команда отменена.");
+        else if (requireTestInstance && !isTestInstance)
+            result = AgentResult.Fail("Сервер больше не помечен как изолированный тестовый; команда отменена.");
         else
         {
             string? installHost = null;
             var installLockAcquired = false;
+            var installOutcomeUnknown = false;
             result = AgentResult.Fail("Команду не удалось отправить агенту.");
             try
             {
@@ -431,7 +437,7 @@ public sealed partial class AgentService(
                         shouldInvoke = false;
                     }
                     else if (connections.HasTestInstallInProgressOnHost(installHost)
-                        || !testInstalls.TryAcquire(installHost, operationId.Value))
+                        || !await testInstalls.TryAcquireAsync(installHost, operationId.Value, ct))
                     {
                         result = AgentResult.Fail("На этом хосте уже устанавливается другой тестовый сервер. Дождитесь завершения установки.");
                         shouldInvoke = false;
@@ -457,15 +463,22 @@ public sealed partial class AgentService(
             }
             catch (Exception e) when (e is AgentOfflineException or OperationCanceledException or HubException or IOException)
             {
+                installOutcomeUnknown = installLockAcquired
+                    && method == AgentMethods.Install
+                    && e is (OperationCanceledException or HubException or IOException);
                 result = AgentResult.Fail(e is OperationCanceledException ? "Агент не ответил вовремя." : e is AgentOfflineException ? e.Message : "Агент не смог выполнить команду: " + e.Message);
             }
             finally
             {
-                if (installLockAcquired && installHost is not null && !result.Ok)
-                    testInstalls.Release(installHost, operationId.Value);
+                if (installLockAcquired && installHost is not null && !result.Ok && !installOutcomeUnknown)
+                    await testInstalls.ReleaseAsync(installHost, operationId.Value);
             }
-            if (installLockAcquired && installHost is not null)
+            if (installLockAcquired && installHost is not null && (result.Ok || installOutcomeUnknown))
+            {
+                if (installOutcomeUnknown)
+                    logger.LogWarning("Test install command outcome is unknown; retaining host lock until operation {OperationId} reaches a terminal agent state", operationId);
                 _ = WatchTestInstallAsync(installHost, serverId, agentId.Value, operationId.Value);
+            }
         }
         result = result with { OperationId = operationId };
         logger.LogInformation("Server command {Method} completed for {ServerId}; accepted={Accepted}; operation={OperationId}",
@@ -521,7 +534,7 @@ public sealed partial class AgentService(
         }
         finally
         {
-            testInstalls.Release(hostname, operationId);
+            await testInstalls.ReleaseAsync(hostname, operationId);
         }
     }
 

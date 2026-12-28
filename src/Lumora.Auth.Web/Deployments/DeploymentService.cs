@@ -17,6 +17,7 @@ public sealed partial class DeploymentService(
 {
     private const string Workflow = "deploy-candidate.yml";
     private const string Event = "workflow_dispatch";
+    private const long MaxWorkflowRunsResponseBytes = 4L * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     public sealed record WorkflowRun(long Id, string Title, string Status, string? Conclusion, string Url, DateTimeOffset CreatedAt);
@@ -65,13 +66,17 @@ public sealed partial class DeploymentService(
                 return ([], response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden
                     ? "GitHub отклонил токен: проверьте доступ Actions read/write к этому репозиторию."
                     : "GitHub не вернул историю deployment workflow.");
-            var payload = await response.Content.ReadFromJsonAsync<WorkflowRunsResponse>(Json, ct);
+            var payload = await ReadJsonLimitedAsync<WorkflowRunsResponse>(response.Content, MaxWorkflowRunsResponseBytes, ct);
             // Return a wider gate window than the UI renders. A few unrelated deploy attempts must not
             // hide a still-valid successful staging run for the digest being promoted.
             return ((IReadOnlyList<WorkflowRun>)(payload?.Runs ?? []).Take(100).Select(run => new WorkflowRun(
                 run.Id, run.DisplayTitle, run.Status, run.Conclusion, run.HtmlUrl, run.CreatedAt)).ToArray(), null);
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or JsonException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException or JsonException or InvalidDataException)
         {
             logger.LogWarning(e, "Could not retrieve deployment workflow runs");
             return ([], "Не удалось связаться с GitHub Actions.");
@@ -103,7 +108,7 @@ public sealed partial class DeploymentService(
         {
             using var client = CreateClient(token);
             var repo = Repository();
-            var response = await client.PostAsJsonAsync($"repos/{repo}/actions/workflows/{Workflow}/dispatches",
+            using var response = await client.PostAsJsonAsync($"repos/{repo}/actions/workflows/{Workflow}/dispatches",
                 new { @ref = "main", inputs = new { target, image_digest = imageDigest, operation_id = operationId.ToString("N") } }, Json, ct);
             if (!response.IsSuccessStatusCode)
             {
@@ -118,7 +123,11 @@ public sealed partial class DeploymentService(
             return new DispatchResult(true, $"Запуск {target} передан GitHub Actions.",
                 $"https://github.com/{repo}/actions/workflows/{Workflow}", operationId);
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception e) when (e is HttpRequestException or OperationCanceledException)
         {
             logger.LogError(e, "Deployment dispatch failed; target={Target}; op={OperationId}", target, operationId);
             return new DispatchResult(false, "Не удалось связаться с GitHub Actions.", OperationId: operationId);
@@ -130,6 +139,28 @@ public sealed partial class DeploymentService(
         var client = clients.CreateClient(nameof(DeploymentService));
         client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", token);
         return client;
+    }
+
+    internal static async Task<T?> ReadJsonLimitedAsync<T>(HttpContent content, long maxBytes, CancellationToken ct)
+    {
+        if (maxBytes < 0)
+            throw new ArgumentOutOfRangeException(nameof(maxBytes));
+        if (content.Headers.ContentLength is { } length && length > maxBytes)
+            throw new InvalidDataException($"GitHub response exceeds the {maxBytes}-byte limit.");
+
+        await using var input = await content.ReadAsStreamAsync(ct);
+        using var buffer = new MemoryStream();
+        var chunk = new byte[81920];
+        int read;
+        while ((read = await input.ReadAsync(chunk, ct)) > 0)
+        {
+            if (read > maxBytes - buffer.Length)
+                throw new InvalidDataException($"GitHub response exceeds the {maxBytes}-byte limit.");
+            await buffer.WriteAsync(chunk.AsMemory(0, read), ct);
+        }
+
+        buffer.Position = 0;
+        return await JsonSerializer.DeserializeAsync<T>(buffer, Json, ct);
     }
 
     private string Repository()

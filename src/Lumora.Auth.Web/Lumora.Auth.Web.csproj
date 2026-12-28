@@ -22,6 +22,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Lumora.Auth.Tests" />
     <EmbeddedResource Include="Agents/install-agent.sh" LogicalName="Lumora.Auth.Web.Agents.install-agent.sh" />
     <EmbeddedResource Include="Agents/install-agent.ps1" LogicalName="Lumora.Auth.Web.Agents.install-agent.ps1" />
     <EmbeddedResource Include="Agents/updater-bootstrap.sh" LogicalName="Lumora.Auth.Web.Agents.updater-bootstrap.sh" />

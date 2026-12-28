@@ -20,6 +20,8 @@ services:
       retries: 10
 
   web:
+    security_opt:
+      - no-new-privileges:true
     build:
       context: .
       dockerfile: src/Lumora.Auth.Web/Dockerfile
