@@ -46,7 +46,10 @@ public static class YggdrasilEndpoints
         api.MapGet("/api/users/profiles/minecraft/{name}", LookupName);
 
         // Texture upload (Bearer access token), used by launchers.
-        api.MapPut("/api/user/profile/{uuid}/{textureType}", UploadTexture);
+        // The file limit is checked after form parsing as well, but Kestrel must cap
+        // the full multipart body before buffering/spooling an oversized upload.
+        api.MapPut("/api/user/profile/{uuid}/{textureType}", UploadTexture)
+            .WithMetadata(new RequestSizeLimitAttribute(TextureImages.MaxUploadBytes + 64 * 1024));
         api.MapDelete("/api/user/profile/{uuid}/{textureType}", DeleteTexture);
 
         // Minimal Minecraft Services API used by 1.19+ clients.

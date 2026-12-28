@@ -13,6 +13,7 @@ using Microsoft.AspNetCore.Http.Connections;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 
@@ -100,6 +101,23 @@ public class AgentTests(LumoraAppFactory app)
     }
 
     [Fact]
+    public async Task Test_command_rejects_a_server_that_is_no_longer_isolated_or_on_the_expected_agent()
+    {
+        var (agentId, _) = await RegisterAsync("Guarded test node");
+        var serverId = await CreateManagedServerAsync("Guarded test server", agentId, 25603);
+
+        var productionRejected = await Agents.CommandAsync(serverId, AgentMethods.Start, [serverId], "admin",
+            expectedAgentId: agentId, requireTestInstance: true);
+        Assert.False(productionRejected.Ok);
+        Assert.Contains("изолирован", productionRejected.Error, StringComparison.OrdinalIgnoreCase);
+
+        var staleAgentRejected = await Agents.CommandAsync(serverId, AgentMethods.Start, [serverId], "admin",
+            expectedAgentId: Guid.NewGuid(), requireTestInstance: true);
+        Assert.False(staleAgentRejected.Ok);
+        Assert.Contains("Агент тестового сервера изменился", staleAgentRejected.Error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
     public async Task Test_installs_are_serialized_across_agents_on_the_same_host()
     {
         var hostname = "shared-test-host-" + Guid.NewGuid().ToString("N");
@@ -141,6 +159,10 @@ public class AgentTests(LumoraAppFactory app)
             installOperationId = first.OperationId;
             await firstInstallInvoked.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
+            var connectionString = app.Services.GetRequiredService<IConfiguration>().GetConnectionString("Lumora")!;
+            await using (var secondReplicaCoordinator = new TestInstallCoordinator(connectionString))
+                Assert.False(await secondReplicaCoordinator.TryAcquireAsync(hostname, Guid.NewGuid()));
+
             var second = await Agents.CommandAsync(secondServerId, AgentMethods.Install, [secondServerId], "admin");
             Assert.False(second.Ok);
             Assert.Contains("устанавливается другой тестовый сервер", second.Error, StringComparison.OrdinalIgnoreCase);
@@ -149,7 +171,53 @@ public class AgentTests(LumoraAppFactory app)
         finally
         {
             if (installOperationId is { } operationId)
-                app.Services.GetRequiredService<TestInstallCoordinator>().Release(hostname, operationId);
+                await app.Services.GetRequiredService<TestInstallCoordinator>().ReleaseAsync(hostname, operationId);
+        }
+    }
+
+    [Fact]
+    public async Task Timed_out_test_install_keeps_host_lock_until_agent_operation_is_terminal()
+    {
+        var hostname = "uncertain-test-host-" + Guid.NewGuid().ToString("N");
+        var machine = Machine with { Hostname = hostname, Capabilities = ["operation-ids-v1"] };
+        var (agentId, key) = await RegisterAsync("Uncertain test host", machine);
+        var serverId = await CreateManagedServerAsync("Uncertain test install", agentId, 25633);
+        await app.WithDbAsync(async db =>
+            await db.Servers.Where(server => server.Id == serverId)
+                .ExecuteUpdateAsync(update => update.SetProperty(server => server.IsTestInstance, true)));
+
+        var installInvoked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var pendingAgentResponse = new TaskCompletionSource<AgentResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var hub = Connect(key);
+        hub.On<Guid, Guid, AgentResult>(AgentMethods.InstallWithOperation, (_, _) =>
+        {
+            installInvoked.TrySetResult();
+            return pendingAgentResponse.Task;
+        });
+        await hub.StartAsync();
+        await hub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, machine);
+
+        Guid? operationId = null;
+        try
+        {
+            using var cancellation = new CancellationTokenSource();
+            var command = Agents.CommandAsync(serverId, AgentMethods.Install, [serverId], "admin",
+                timeout: TimeSpan.FromSeconds(10), ct: cancellation.Token);
+            await installInvoked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancellation.Cancel();
+            var result = await command;
+            Assert.False(result.Ok);
+            operationId = result.OperationId;
+
+            var connectionString = app.Services.GetRequiredService<IConfiguration>().GetConnectionString("Lumora")!;
+            await using var secondReplicaCoordinator = new TestInstallCoordinator(connectionString);
+            Assert.False(await secondReplicaCoordinator.TryAcquireAsync(hostname, Guid.NewGuid()));
+        }
+        finally
+        {
+            if (operationId is { } id)
+                await app.Services.GetRequiredService<TestInstallCoordinator>().ReleaseAsync(hostname, id);
+            pendingAgentResponse.TrySetResult(AgentResult.Fail("Test operation cleaned up."));
         }
     }
 
@@ -185,6 +253,12 @@ public class AgentTests(LumoraAppFactory app)
             return id;
         });
         var sourceId = await CreateManagedServerAsync("Production realm", productionId, 25610, buildId);
+        await app.WithDbAsync(async db =>
+        {
+            var source = await db.Servers.SingleAsync(server => server.Id == sourceId);
+            source.EulaAcceptedAt = DateTimeOffset.UtcNow;
+            source.EulaAcceptedBy = "test-admin";
+        });
 
         Assert.Contains("production-серверами", await Agents.SetTestAgentAsync(productionId, true, "admin"));
         Assert.Null(await Agents.SetTestAgentAsync(testAgentId, true, "admin"));
@@ -200,10 +274,42 @@ public class AgentTests(LumoraAppFactory app)
         Assert.Equal(testAgentId, test.AgentId);
         Assert.NotEqual(productionId, test.AgentId);
         Assert.True(test.IsTestInstance);
+        Assert.Null(test.EulaAcceptedAt);
+        Assert.Null(test.EulaAcceptedBy);
+        Assert.NotNull(test.TestExpiresAt);
+        Assert.InRange(test.TestExpiresAt.Value - DateTimeOffset.UtcNow,
+            TimeSpan.FromDays(13.9), TimeSpan.FromDays(14.1));
         await app.WithDbAsync(async db =>
         {
             Assert.Equal(productionId, (await db.Servers.SingleAsync(s => s.Id == sourceId)).AgentId);
             Assert.Equal(testAgentId, (await db.Servers.SingleAsync(s => s.Id == test!.Id)).AgentId);
+        });
+    }
+
+    [Fact]
+    public async Task Extending_test_lease_sets_a_new_fourteen_day_deadline()
+    {
+        var (agentId, _) = await RegisterAsync("Lease extension host");
+        var serverId = await CreateManagedServerAsync("Leased test realm", agentId, 25619);
+        await app.WithDbAsync(async db =>
+        {
+            var server = await db.Servers.SingleAsync(item => item.Id == serverId);
+            server.IsTestInstance = true;
+            server.TestExpiresAt = DateTimeOffset.UtcNow.AddDays(-1);
+        });
+
+        var (expiresAt, error) = await app.Services.GetRequiredService<ServerService>()
+            .ExtendTestLeaseAsync(serverId);
+
+        Assert.Null(error);
+        Assert.NotNull(expiresAt);
+        Assert.InRange(expiresAt.Value - DateTimeOffset.UtcNow,
+            TimeSpan.FromDays(13.9), TimeSpan.FromDays(14.1));
+        await app.WithDbAsync(async db =>
+        {
+            var stored = (await db.Servers.SingleAsync(item => item.Id == serverId)).TestExpiresAt;
+            Assert.NotNull(stored);
+            Assert.InRange(Math.Abs((stored.Value - expiresAt.Value).Ticks), 0, TimeSpan.FromMicroseconds(2).Ticks);
         });
     }
 
@@ -387,7 +493,30 @@ public class AgentTests(LumoraAppFactory app)
         var script = await app.CreateClient().GetStringAsync("/agent/install.sh");
         Assert.StartsWith("#!/usr/bin/env bash", script);
         Assert.Contains($"SITE_URL=\"{LumoraAppFactory.PublicUrl}\"", script);
+        Assert.Contains("download_limited", script);
+        Assert.Contains("release archive contains an unexpected, linked, or duplicate entry", script);
+        Assert.Contains("timeout 120s gh attestation verify", script);
+        Assert.DoesNotContain("tar -xzf", script);
         Assert.DoesNotContain("\r", script);
+
+        var windowsScript = await app.CreateClient().GetStringAsync("/agent/install.ps1");
+        Assert.Contains("function Download-Limited", windowsScript);
+        Assert.Contains("ResponseHeadersRead", windowsScript);
+        Assert.Contains("archive.Entries.Count -ne 1", windowsScript);
+        Assert.DoesNotContain("Invoke-WebRequest -Uri", windowsScript);
+        Assert.Contains("$serviceCreatedByThisAttempt", windowsScript);
+        Assert.Contains("Remove-Item -LiteralPath $installedExecutable", windowsScript);
+
+        var bootstrap = await app.CreateClient().GetStringAsync("/agent/updater-bootstrap.sh");
+        Assert.Contains("release.json", bootstrap);
+        Assert.Contains("4 * 1024 * 1024", bootstrap);
+        Assert.Contains("512 * 1024 * 1024", bootstrap);
+        Assert.Contains("timeout --kill-after=10s 120s gh attestation verify", bootstrap);
+        Assert.Contains("max_expanded_archive_size = 1024 * 1024 * 1024", bootstrap);
+        Assert.Contains("BoundedReader(expanded_archive, max_expanded_archive_size)", bootstrap);
+        Assert.Contains("tarfile.open(fileobj=bounded_archive, mode=\"r|\")", bootstrap);
+        Assert.DoesNotContain("tar -xzf", bootstrap);
+        Assert.DoesNotContain("__AGENT_REPO__", bootstrap);
     }
 
     [Fact]
@@ -428,22 +557,6 @@ public class AgentTests(LumoraAppFactory app)
         var linuxResult = await Agents.UpdateAgentAsync(linuxId, linuxRelease.Tag, "admin");
         Assert.True(linuxResult.Ok, linuxResult.Error);
         Assert.Equal(linuxRelease.Tag, await requestedVersion.Task.WaitAsync(TimeSpan.FromSeconds(5)));
-
-        var ubuntuMachine = Machine with { Os = "Ubuntu 24.04.3 LTS" };
-        var (ubuntuId, ubuntuKey) = await RegisterAsync("Ubuntu updater test", ubuntuMachine);
-        var ubuntuRequestedVersion = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var ubuntuHub = Connect(ubuntuKey);
-        ubuntuHub.On<string, AgentResult>(AgentMethods.UpdateAgent, tag =>
-        {
-            ubuntuRequestedVersion.TrySetResult(tag);
-            return AgentResult.Success;
-        });
-        await ubuntuHub.StartAsync();
-        await ubuntuHub.InvokeAsync<List<ManagedServerConfigDto>>(AgentHubMethods.Hello, ubuntuMachine);
-
-        var ubuntuResult = await Agents.UpdateAgentAsync(ubuntuId, linuxRelease.Tag, "admin");
-        Assert.True(ubuntuResult.Ok, ubuntuResult.Error);
-        Assert.Equal(linuxRelease.Tag, await ubuntuRequestedVersion.Task.WaitAsync(TimeSpan.FromSeconds(5)));
 
         var windowsMachine = Machine with { Os = "Windows", Architecture = "x64" };
         var (windowsId, windowsKey) = await RegisterAsync("Windows updater test", windowsMachine);

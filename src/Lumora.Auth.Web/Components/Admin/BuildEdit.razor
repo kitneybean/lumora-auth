@@ -556,7 +556,8 @@
                 {
                     // ZipArchive needs a seekable stream: spool to a temp file first.
                     var tmp = Path.Combine(Path.GetTempPath(), "lumora-upload-" + Guid.NewGuid().ToString("N") + ".zip");
-                    await using (var spool = new FileStream(tmp, FileMode.Create, FileAccess.ReadWrite, FileShare.None, 81920, FileOptions.DeleteOnClose))
+                    await using (var spool = new FileStream(tmp, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+                        81920, FileOptions.Asynchronous | FileOptions.DeleteOnClose))
                     {
                         await CopyUploadToAsync(browserStream, spool, cancellation.Token);
                         uploadTransferring = false;
@@ -585,7 +586,8 @@
                         skipped.Add(file.Name);
                         continue;
                     }
-                    result = await BuildsService.AddFileAsync(Id, path, browserStream, cancellation.Token, progress: new Progress<long>(ReportUploadBytes), operationId: operationId);
+                    result = await BuildsService.AddFileAsync(Id, path, browserStream, cancellation.Token,
+                        progress: new Progress<long>(ReportUploadBytes), operationId: operationId, expectedBytes: file.Size);
                     uploadTransferring = false;
                 }
                 added += result.Added;
@@ -615,10 +617,14 @@
         int read;
         while ((read = await source.ReadAsync(buffer, cancellationToken)) > 0)
         {
+            if (read > MaxFileSize - total)
+                throw new InvalidDataException($"Загружаемый файл превышает ограничение {Builds.Size(MaxFileSize)}.");
             await destination.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
             total += read;
             ReportUploadBytes(total);
         }
+        if (total != uploadFileSize)
+            throw new InvalidDataException($"Загрузка файла завершилась на {Builds.Size(total)}; ожидалось {Builds.Size(uploadFileSize)}.");
     }
 
     private void ReportUploadBytes(long received)

@@ -1,0 +1,33 @@
+@using Lumora.Auth.Web.Settings
+
+<div class="small mb-3" role="status">
+    @if (!Configured)
+    {
+        <span class="text-warning-emphasis">Письма для восстановления не отправляются. Включите и настройте SMTP, затем отправьте тест.</span>
+    }
+    else if (Latest is { } attempt)
+    {
+        <span>Последняя попытка отправить письмо аккаунта (@attempt.AtUtc.ToString("yyyy-MM-dd HH:mm") UTC): </span>
+        @switch (attempt.State)
+        {
+            case AccountMailState.AcceptedByRelay:
+                <span>SMTP-сервер принял письмо. Доставка в ящик не проверена.</span>
+                break;
+            case AccountMailState.Failed:
+                <span class="text-warning-emphasis">ошибка отправки. Проверьте настройки SMTP и отправьте тест.</span>
+                break;
+            default:
+                <span>отправка была отключена. Проверьте текущие настройки тестовым письмом.</span>
+                break;
+        }
+    }
+    else
+    {
+        <span>Настройки сохранены; попыток отправки писем аккаунтов после запуска не наблюдалось. Отправьте тест.</span>
+    }
+</div>
+
+@code {
+    [Parameter] public bool Configured { get; set; }
+    [Parameter] public AccountMailAttempt? Latest { get; set; }
+}

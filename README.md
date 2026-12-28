@@ -1,5 +1,7 @@
 # lumora-auth
 
+[Технический долг, критерии приёмки и проверка релиз-кандидата](docs/LUMORA-TECH-DEBT.md).
+
 Сервер авторизации **Lumora** для Minecraft: аккаунты, скины, сборки и игровые серверы.
 ASP.NET Core (.NET 10) + Blazor + PostgreSQL.
 
@@ -180,10 +182,8 @@ production `.env` и compose-файл) и `LUMORA_DEPLOY_STATE_DIR` (общая 
 health check и при ошибке возвращает предыдущий образ. Резервная копия базы остаётся для ручного восстановления,
 если новая версия уже изменила схему. Реальные GitHub jobs не запускались при разработке этого интерфейса.
 
-**Бэкапы:** `deploy/backup.sh` — дамп базы и папка данных (ключ подписи скинов, скины, файлы сборок) в
-`deploy/backups/`, хранит 14 последних. Автоматический rollout сохраняет отдельную копию в `deploy/backups/rollout-*`.
-Поставьте также регулярный cron, например `0 4 * * * /opt/lumora-auth/deploy/backup.sh`,
-и копируйте бэкапы на другой сервер. Восстановление: `deploy/restore.sh <dump> <tar.gz>`.
+**Бэкапы:** после установки root helper используйте `/usr/local/lib/lumora-deploy/backup.sh` — он сохраняет дамп базы и `/data` (ключ подписи скинов, скины, файлы сборок) в закрытый каталог `/var/lib/lumora-deploy/backups/` и оставляет 14 последних копий каждого типа. Автоматическое production-продвижение делает резервную копию туда же перед переключением образа. Перед восстановлением архив `/data` проверяется до остановки сайта: разрешены только относительные пути обычных файлов и каталогов, максимум 100 000 записей и 20 GiB распакованных данных; ссылки и специальные файлы отклоняются.
+Регулярный cron пример: `0 4 * * * LUMORA_DEPLOY_ROOT=/opt/lumora-auth LUMORA_DEPLOY_STATE_DIR=/var/lib/lumora-deploy /usr/local/lib/lumora-deploy/backup.sh`. Копируйте резервные файлы на другой сервер. Восстановление (остановит сайт и заменит БД и `/data`): `sudo /usr/local/lib/lumora-deploy/restore.sh /var/lib/lumora-deploy/backups/lumora-db-<timestamp>.dump /var/lib/lumora-deploy/backups/lumora-data-<timestamp>.tar.gz`. Если восстановление завершится ошибкой, веб-сервис останется остановленным для ручной проверки.
 
 Сайт за своим прокси (nginx и т. п.): пробросьте заголовки `X-Forwarded-For/Proto/Host` и задайте
 `Lumora__BehindProxy=true`, иначе сайт не поймёт, что он за HTTPS.

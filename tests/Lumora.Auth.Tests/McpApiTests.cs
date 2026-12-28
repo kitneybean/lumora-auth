@@ -8,8 +8,10 @@ using Lumora.Auth.Web.Admin;
 using Lumora.Auth.Web.Agents;
 using Lumora.Auth.Web.Builds;
 using Lumora.Auth.Web.Mcp;
+using Lumora.Auth.Web.Security;
 using Lumora.Contracts;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.AspNetCore.Http.Connections;
@@ -18,6 +20,83 @@ using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
 namespace Lumora.Auth.Tests;
+
+public sealed class McpTestRunCoordinatorTests
+{
+    private sealed class NoopRunLocks : IMcpTestRunLockCoordinator
+    {
+        public Task<IAsyncDisposable?> TryAcquireAsync(Guid serverId, CancellationToken ct = default) =>
+            Task.FromResult<IAsyncDisposable?>(new Lease());
+
+        private sealed class Lease : IAsyncDisposable
+        {
+            public ValueTask DisposeAsync() => ValueTask.CompletedTask;
+        }
+    }
+
+    [Fact]
+    public void Rejected_full_queue_requests_do_not_accumulate_in_history()
+    {
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        var coordinator = new McpTestRunCoordinator(provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<McpTestRunCoordinator>.Instance, new NoopRunLocks());
+        var accepted = 0;
+        for (var i = 0; i < 1024; i++)
+        {
+            var request = new McpTestRunRequest(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
+                1, "test", null);
+            if (coordinator.TryQueue(request, out _, out _))
+                accepted++;
+        }
+
+        Assert.Equal(16, accepted);
+        Assert.Equal(accepted, coordinator.HistoryCount);
+    }
+
+    [Fact]
+    public void Reused_operation_id_cannot_replace_an_existing_test_run()
+    {
+        using var provider = new ServiceCollection().BuildServiceProvider();
+        var coordinator = new McpTestRunCoordinator(provider.GetRequiredService<IServiceScopeFactory>(),
+            NullLogger<McpTestRunCoordinator>.Instance, new NoopRunLocks());
+        var operationId = Guid.NewGuid();
+        var firstServer = Guid.NewGuid();
+        var first = new McpTestRunRequest(operationId, firstServer, Guid.NewGuid(), Guid.NewGuid(), 1, "test", null);
+        var collision = new McpTestRunRequest(operationId, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 2, "test", null);
+
+        Assert.True(coordinator.TryQueue(first, out _, out _));
+        Assert.False(coordinator.TryQueue(collision, out _, out var reason));
+        Assert.Contains("already in use", reason, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(firstServer, coordinator.GetStatus(operationId)!.ServerId);
+        Assert.Equal(1, coordinator.HistoryCount);
+    }
+}
+
+[Collection(AppCollection.Name)]
+public sealed class McpTestRunLockTests(LumoraAppFactory app)
+{
+    [Fact]
+    public async Task Advisory_lock_is_shared_by_independent_panel_coordinators()
+    {
+        var connectionString = app.Services.GetRequiredService<IConfiguration>().GetConnectionString("Lumora")!;
+        var firstCoordinator = new McpTestRunLockCoordinator(connectionString);
+        var secondCoordinator = new McpTestRunLockCoordinator(connectionString);
+        var serverId = Guid.NewGuid();
+        var first = await firstCoordinator.TryAcquireAsync(serverId);
+        Assert.NotNull(first);
+        try
+        {
+            await using var concurrent = await secondCoordinator.TryAcquireAsync(serverId);
+            Assert.Null(concurrent);
+        }
+        finally
+        {
+            await first.DisposeAsync();
+        }
+        await using var afterRelease = await secondCoordinator.TryAcquireAsync(serverId);
+        Assert.NotNull(afterRelease);
+    }
+}
 
 [Collection(AppCollection.Name)]
 public sealed class McpApiTests(LumoraAppFactory app)
@@ -103,6 +182,10 @@ public sealed class McpApiTests(LumoraAppFactory app)
         var result = await client.CallToolAsync("get_diagnostics", new Dictionary<string, object?>());
         Assert.NotEqual(true, result.IsError);
         Assert.NotEmpty(result.Content);
+
+        var snapshot = await app.Services.GetRequiredService<DiagnosticsExportService>().CreateAsync();
+        Assert.Equal(AuditService.QueueCapacity, snapshot.AuditQueue.Capacity);
+        Assert.Equal(0, snapshot.AuditQueue.DroppedEvents);
     }
 
     [Fact]
@@ -175,6 +258,7 @@ public sealed class McpApiTests(LumoraAppFactory app)
         var snapshot = await service.CreateAsync();
         var exported = JsonSerializer.Serialize(snapshot);
 
+        Assert.Empty(snapshot.TruncatedSections);
         var audit = Assert.Single(snapshot.RecentFailedActions, item => item.OperationId == operationId);
         Assert.Equal("admin.test.action", audit.Action);
         Assert.Contains(operationId.ToString(), exported, StringComparison.OrdinalIgnoreCase);
@@ -269,8 +353,11 @@ public sealed class McpApiTests(LumoraAppFactory app)
             await db.SaveChangesAsync();
         });
 
-        const string log = """
+        var log = """
             [12:00:00] [Server thread/ERROR]: Failed to load config for McpPrivatePlayer at 203.0.113.77 and 2001:db8::1 on mcp-read-host.example.invalid; email mcp-reader@example.invalid token=mcp-private-secret-value Authorization: Bearer lmc_abcdefghijklmnopqrstuvwxyz0123456789
+            [12:00:01] [Server thread/ERROR]: {"password":"private quoted secret value","token":"private json token value","accessToken":"private access token value","refresh_token":"private refresh token value","client_secret":"private client secret value"} authorization=Bearer private-authorization-token; eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c
+            [12:00:01] [User Authenticator #1/ERROR]: Failed to verify username 'UnlistedLoginAttempt' from 203.0.113.78
+            [12:00:01] [Server thread/WARN]: Disconnecting Player{UnlistedLoginAttempt,uuid=12345678-1234-4abc-8def-1234567890ab}: Invalid profile
                 at net.example.ModLoader.load(ModLoader.java:42)
             [12:00:01] [Server thread/INFO]: <McpPrivatePlayer> private chat message
             [12:00:02] [Server thread/INFO]: McpPrivatePlayer joined the game
@@ -284,12 +371,20 @@ public sealed class McpApiTests(LumoraAppFactory app)
             })
             .Build();
         hub.On<Guid, string, ServerFileContentDto>(AgentMethods.ReadFile, (_, path) =>
-            new ServerFileContentDto(path is "logs/latest.log" or "server.properties" or "eula.txt", null, path,
+            new ServerFileContentDto(path is "logs/latest.log" or "server.properties" or "eula.txt"
+                    || path.StartsWith("crash-reports/", StringComparison.Ordinal), null, path,
                 path switch
                 {
                     "logs/latest.log" => log,
                     "server.properties" => "max-players=20\nserver-port=25641\nrcon.password=secret-property-value\nmotd=private server name\n",
                     "eula.txt" => "# secret from untrusted file\neula=true\nprivate-value=do-not-return\n",
+                    "crash-reports/crash-2026-12-14_15.30.00-server.txt" => """
+                        java.lang.IllegalStateException: failure for McpPrivatePlayer at 203.0.113.77
+                        -- Player being ticked --
+                        Entity Name: UnlistedCrashPlayer
+                        Entity's Display Name: {"text":"UnlistedCrashPlayer"}
+                        Player UUID: 12345678-1234-4abc-8def-1234567890ab
+                        """,
                     _ => null,
                 }, true));
         await hub.StartAsync();
@@ -321,7 +416,29 @@ public sealed class McpApiTests(LumoraAppFactory app)
         Assert.DoesNotContain(privateEmail, output, StringComparison.OrdinalIgnoreCase);
         Assert.DoesNotContain(privateSecret, output, StringComparison.Ordinal);
         Assert.DoesNotContain(privateBearer, output, StringComparison.Ordinal);
+        Assert.DoesNotContain("private quoted secret value", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("private json token value", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("private access token value", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("private refresh token value", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("private client secret value", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-authorization-token", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9", output, StringComparison.Ordinal);
         Assert.DoesNotContain("private chat message", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("UnlistedLoginAttempt", output, StringComparison.Ordinal);
+
+        log = string.Join("\n", Enumerable.Repeat($"[ERROR] {new string('x', 600)}", 120));
+        var longLogResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "logs/latest.log",
+        });
+        var longLogOutput = Assert.IsType<TextContentBlock>(Assert.Single(longLogResult.Content)).Text;
+        using (var longLogJson = JsonDocument.Parse(longLogOutput))
+        {
+            var sanitizedContent = longLogJson.RootElement.GetProperty("content").GetString()!;
+            Assert.True(sanitizedContent.Length <= 12 * 1024);
+            Assert.EndsWith("[output truncated]", sanitizedContent, StringComparison.Ordinal);
+        }
 
         var propertiesResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
         {
@@ -360,6 +477,122 @@ public sealed class McpApiTests(LumoraAppFactory app)
         });
         Assert.NotEqual(true, sensitivePathResult.IsError);
         Assert.Contains("Only server.properties", Assert.IsType<TextContentBlock>(Assert.Single(sensitivePathResult.Content)).Text, StringComparison.Ordinal);
+
+        var crashReportResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "crash-reports/crash-2026-12-14_15.30.00-server.txt",
+        });
+        var crashReportOutput = Assert.IsType<TextContentBlock>(Assert.Single(crashReportResult.Content)).Text;
+        Assert.Contains("IllegalStateException", crashReportOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain(privatePlayer, crashReportOutput, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain(privateIp, crashReportOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("UnlistedCrashPlayer", crashReportOutput, StringComparison.Ordinal);
+
+        var unsafeCrashPathResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "crash-reports/player@example.invalid.txt",
+        });
+        Assert.Contains("Only server.properties", Assert.IsType<TextContentBlock>(Assert.Single(unsafeCrashPathResult.Content)).Text, StringComparison.Ordinal);
+
+        await app.WithDbAsync(async db =>
+        {
+            var server = await db.Servers.FindAsync(testServerId);
+            server!.TestWhitelistJson = "{}";
+            await db.SaveChangesAsync();
+        });
+        var malformedWhitelistResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "logs/latest.log",
+        });
+        using (var malformedWhitelistJson = JsonDocument.Parse(Assert.IsType<TextContentBlock>(Assert.Single(malformedWhitelistResult.Content)).Text))
+        {
+            var content = malformedWhitelistJson.RootElement.GetProperty("content").GetString()!;
+            Assert.Contains("omitted because the test whitelist cannot be safely redacted", content, StringComparison.Ordinal);
+            Assert.DoesNotContain("Failed to load config", content, StringComparison.Ordinal);
+        }
+
+        await app.WithDbAsync(async db =>
+        {
+            var server = await db.Servers.FindAsync(testServerId);
+            server!.TestWhitelistJson = "[{}]";
+            await db.SaveChangesAsync();
+        });
+        var malformedWhitelistEntryResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "logs/latest.log",
+        });
+        Assert.Contains("omitted because the test whitelist cannot be safely redacted",
+            Assert.IsType<TextContentBlock>(Assert.Single(malformedWhitelistEntryResult.Content)).Text, StringComparison.Ordinal);
+
+        var oversizedWhitelist = JsonSerializer.Serialize(Enumerable.Range(0, 4097).Select(index => new { name = $"Player{index}" }));
+        await app.WithDbAsync(async db =>
+        {
+            var server = await db.Servers.FindAsync(testServerId);
+            server!.TestWhitelistJson = oversizedWhitelist;
+            await db.SaveChangesAsync();
+        });
+        var oversizedWhitelistResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "logs/latest.log",
+        });
+        using var oversizedWhitelistJson = JsonDocument.Parse(Assert.IsType<TextContentBlock>(Assert.Single(oversizedWhitelistResult.Content)).Text);
+        Assert.Contains("omitted because the test whitelist cannot be safely redacted",
+            oversizedWhitelistJson.RootElement.GetProperty("content").GetString(), StringComparison.Ordinal);
+
+        await app.WithDbAsync(async db =>
+        {
+            var server = await db.Servers.FindAsync(testServerId);
+            server!.TestWhitelistJson = JsonSerializer.Serialize(new[] { new { name = new string('A', 256 * 1024) } });
+            await db.SaveChangesAsync();
+        });
+        var oversizedWhitelistPayloadResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "logs/latest.log",
+        });
+        Assert.Contains("omitted because the test whitelist cannot be safely redacted",
+            Assert.IsType<TextContentBlock>(Assert.Single(oversizedWhitelistPayloadResult.Content)).Text, StringComparison.Ordinal);
+
+        await app.WithDbAsync(async db =>
+        {
+            var server = await db.Servers.FindAsync(testServerId);
+            server!.TestWhitelistJson = null;
+            await db.SaveChangesAsync();
+        });
+        var missingWhitelistResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "logs/latest.log",
+        });
+        var missingWhitelistOutput = Assert.IsType<TextContentBlock>(Assert.Single(missingWhitelistResult.Content)).Text;
+        Assert.Contains("omitted because the test whitelist cannot be safely redacted", missingWhitelistOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("Failed to load config", missingWhitelistOutput, StringComparison.Ordinal);
+
+        await app.WithDbAsync(async db =>
+        {
+            var server = await db.Servers.FindAsync(testServerId);
+            server!.TestWhitelistJson = "[]";
+            await db.SaveChangesAsync();
+        });
+        await app.WithDbAsync(async db =>
+        {
+            var agent = await db.Agents.SingleAsync(item => item.Id == registered.AgentId);
+            agent.Hostname = null;
+            await db.SaveChangesAsync();
+        });
+        var missingHostnameResult = await client.CallToolAsync("read_test_server_file", new Dictionary<string, object?>
+        {
+            ["serverId"] = testServerId.ToString(),
+            ["path"] = "logs/latest.log",
+        });
+        var missingHostnameOutput = Assert.IsType<TextContentBlock>(Assert.Single(missingHostnameResult.Content)).Text;
+        Assert.Contains("hostname is unavailable for safe redaction", missingHostnameOutput, StringComparison.Ordinal);
+        Assert.DoesNotContain("Failed to load config", missingHostnameOutput, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -428,6 +661,19 @@ public sealed class McpApiTests(LumoraAppFactory app)
             }, pollHttp, NullLoggerFactory.Instance, ownsHttpClient: false);
             await using var pollClient = await McpClient.CreateAsync(pollTransport);
 
+            var blocked = await client.CallToolAsync("run_test_server_startup",
+                new Dictionary<string, object?> { ["serverId"] = serverId.ToString() });
+            var blockedText = Assert.IsType<TextContentBlock>(Assert.Single(blocked.Content)).Text;
+            Assert.Contains("Accept the Minecraft EULA", blockedText, StringComparison.Ordinal);
+            Assert.False(installRequested.Task.IsCompleted);
+            await app.WithDbAsync(async db =>
+            {
+                var server = await db.Servers.SingleAsync(item => item.Id == serverId);
+                server.EulaAcceptedAt = DateTimeOffset.UtcNow;
+                server.EulaAcceptedBy = "test-admin";
+                await db.SaveChangesAsync();
+            });
+
             var result = await client.CallToolAsync("run_test_server_startup",
                 new Dictionary<string, object?> { ["serverId"] = serverId.ToString() });
             Assert.NotEqual(true, result.IsError);
@@ -467,5 +713,19 @@ public sealed class McpApiTests(LumoraAppFactory app)
             await Task.Delay(50);
         }
         Assert.Fail("The expected asynchronous operation state was not reached.");
+    }
+}
+
+public sealed class McpTestFileSanitizerTests
+{
+    [Fact]
+    public void Oversized_diagnostic_input_is_bounded_and_marked_before_sanitization()
+    {
+        var input = $"[ERROR] {new string('x', 1024 * 1024 + 100)}";
+
+        var sanitized = McpTestFileSanitizer.Sanitize("log", input, "[]", "test-host");
+
+        Assert.True(sanitized.Length <= 12 * 1024);
+        Assert.Contains("input truncated before sanitization", sanitized, StringComparison.Ordinal);
     }
 }

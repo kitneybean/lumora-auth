@@ -40,6 +40,7 @@ public static class LauncherEndpoints
 
     private static async Task<IResult> Servers(HttpContext http, LumoraDbContext db, IOptions<LumoraOptions> options, TokenService tokens, CancellationToken ct)
     {
+        PreventSharedCaching(http);
         var url = PublicUrl(options);
         var access = await CurrentAccessAsync(http, tokens, ct);
         var candidates = await db.Servers.AsNoTracking()
@@ -63,6 +64,7 @@ public static class LauncherEndpoints
 
     private static async Task<IResult> Manifest(Guid id, HttpContext http, LumoraDbContext db, IOptions<LumoraOptions> options, TokenService tokens, CancellationToken ct)
     {
+        PreventSharedCaching(http);
         var build = await db.Builds.AsNoTracking().Include(b => b.Files).FirstOrDefaultAsync(b => b.Id == id, ct);
         if (build is null)
             return Results.NotFound();
@@ -98,6 +100,7 @@ public static class LauncherEndpoints
 
     private static async Task<IResult> File(string sha1, HttpContext http, LumoraDbContext db, TokenService tokens, BuildFileStore store, IMemoryCache cache, CancellationToken ct)
     {
+        PreventSharedCaching(http);
         if (!store.Exists(sha1))
             return Results.NotFound();
         var access = await CurrentAccessAsync(http, tokens, ct);
@@ -175,6 +178,9 @@ public static class LauncherEndpoints
 
     private static string IconVersion(string base64) =>
         Convert.ToHexStringLower(SHA1.HashData(Encoding.ASCII.GetBytes(base64)))[..8];
+
+    private static void PreventSharedCaching(HttpContext http) =>
+        http.Response.Headers.CacheControl = "private, no-store";
 
     private static async ValueTask<object?> RequireToken(EndpointFilterInvocationContext context, EndpointFilterDelegate next)
     {

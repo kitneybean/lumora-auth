@@ -5,17 +5,43 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - uses: actions/setup-dotnet@v5
         with:
           dotnet-version: 10.0.x
+      - name: Test deployment helper policies
+        run: python3 -m unittest discover -s deploy/tests -v
+      - name: Validate isolated staging Compose configuration
+        env:
+          LUMORA_STAGING_IMAGE: ghcr.io/kitneybean/lumora-auth@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+        run: docker compose --project-directory deploy --env-file deploy/.env.example -f deploy/docker-compose.staging.yml -p lumora-staging-local config --quiet
+      - name: Validate production Compose configuration
+        run: docker compose --project-directory deploy --env-file deploy/.env.example -f deploy/docker-compose.yml -p lumora-auth config --quiet
       - name: Check agent bootstrap shell syntax
         run: bash -n src/Lumora.Auth.Web/Agents/updater-bootstrap.sh
-      - run: dotnet restore
+      - run: dotnet restore -warnaserror:NU1901,NU1902,NU1903,NU1904
+      - name: Check resolved NuGet dependencies for advisories
+        run: dotnet list Lumora.Auth.slnx package --vulnerable --include-transitive
+      - name: Generate CycloneDX SBOM
+        run: |
+          dotnet tool install --tool-path "$RUNNER_TEMP/dotnet-tools" CycloneDX --version 6.3.2
+          "$RUNNER_TEMP/dotnet-tools/dotnet-CycloneDX" Lumora.Auth.slnx -o artifacts/sbom -F Json -ns -dpr
+      - name: Upload CycloneDX SBOM
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumora-auth-sbom-${{ github.sha }}
+          path: artifacts/sbom/bom.json
+          if-no-files-found: error
+          retention-days: 90
       - run: dotnet build --no-restore -c Release
       - run: dotnet test --no-build -c Release
 
@@ -24,4 +50,6 @@ jobs:
     needs: build
     steps:
       - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - run: docker build -f src/Lumora.Auth.Web/Dockerfile -t lumora-auth:ci .

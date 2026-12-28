@@ -93,6 +93,8 @@ builder.Services.AddLumoraAgents();
 builder.Services.AddHttpContextAccessor();
 builder.Services.AddScoped<Lumora.Auth.Web.Mcp.McpAccessKeyService>();
 builder.Services.AddScoped<Lumora.Auth.Web.Mcp.LumoraMcpTools>();
+builder.Services.AddSingleton<Lumora.Auth.Web.Mcp.IMcpTestRunLockCoordinator>(
+    _ => new Lumora.Auth.Web.Mcp.McpTestRunLockCoordinator(connectionString));
 builder.Services.AddSingleton<Lumora.Auth.Web.Mcp.McpTestRunCoordinator>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<Lumora.Auth.Web.Mcp.McpTestRunCoordinator>());
 builder.Services.AddMcpServer()

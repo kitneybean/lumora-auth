@@ -1,5 +1,6 @@
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
+using System.Text.Json;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
 
@@ -12,6 +13,8 @@ public sealed class AgentReleaseService(
     ILogger<AgentReleaseService> logger)
 {
     private static readonly TimeSpan CacheDuration = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan RequestTimeout = TimeSpan.FromSeconds(15);
+    private const int MaxReleaseMetadataBytes = 4 * 1024 * 1024;
     private static readonly Regex RepositoryPattern = new("^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", RegexOptions.Compiled);
     private static readonly Regex TagPattern = new("^v?(\\d+)\\.(\\d+)\\.(\\d+)$", RegexOptions.Compiled);
     private static readonly Regex AgentServiceNamePattern = new("^lumora-agent(?:-[a-z0-9-]+)?\\.service$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
@@ -31,22 +34,49 @@ public sealed class AgentReleaseService(
         try
         {
             var client = clients.CreateClient(nameof(AgentReleaseService));
-            using var response = await client.GetAsync($"https://api.github.com/repos/{repository}/releases/latest", ct);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(RequestTimeout);
+            using var response = await client.GetAsync($"https://api.github.com/repos/{repository}/releases/latest",
+                HttpCompletionOption.ResponseHeadersRead, timeout.Token);
             if (!response.IsSuccessStatusCode)
                 return null;
-            var release = await response.Content.ReadFromJsonAsync<GitHubRelease>(cancellationToken: ct);
-            if (release is null || !TryVersion(release.TagName, out var version))
+            var metadata = await ReadBoundedAsync(response.Content, timeout.Token);
+            var release = JsonSerializer.Deserialize<GitHubRelease>(metadata);
+            if (release is null || release.Prerelease || !TryVersion(release.TagName, out var version))
                 return null;
             var result = new AgentReleaseInfo(version, release.TagName, release.Name, ReleaseUrl(repository, release.TagName), release.Prerelease,
                 release.Assets.Select(asset => asset.Name).Where(name => !string.IsNullOrWhiteSpace(name)).ToHashSet(StringComparer.Ordinal));
             cache.Set(cacheKey, result, CacheDuration);
             return result;
         }
-        catch (Exception e) when (e is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            logger.LogInformation("Timed out while checking the latest Lumora Agent release");
+            return null;
+        }
+        catch (Exception e) when (e is HttpRequestException or JsonException or InvalidDataException)
         {
             logger.LogInformation(e, "Could not check the latest Lumora Agent release");
             return null;
         }
+    }
+
+    private static async Task<byte[]> ReadBoundedAsync(HttpContent content, CancellationToken ct)
+    {
+        if (content.Headers.ContentLength is { } length && length > MaxReleaseMetadataBytes)
+            throw new InvalidDataException("GitHub release metadata exceeds the 4 MiB limit.");
+
+        await using var input = await content.ReadAsStreamAsync(ct);
+        using var output = new MemoryStream();
+        var buffer = new byte[32 * 1024];
+        int read;
+        while ((read = await input.ReadAsync(buffer, ct)) > 0)
+        {
+            if (read > MaxReleaseMetadataBytes - output.Length)
+                throw new InvalidDataException("GitHub release metadata exceeds the 4 MiB limit.");
+            await output.WriteAsync(buffer.AsMemory(0, read), ct);
+        }
+        return output.ToArray();
     }
 
     public static bool IsNewer(string? installed, AgentReleaseInfo latest) =>

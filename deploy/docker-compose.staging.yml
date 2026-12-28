@@ -1,0 +1,64 @@
+name: lumora-staging-local
+
+services:
+  db-staging:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: lumora_staging
+      POSTGRES_USER: lumora_staging
+      POSTGRES_PASSWORD: ${STAGING_POSTGRES_PASSWORD:?set STAGING_POSTGRES_PASSWORD in the staging environment file}
+    volumes:
+      - staging-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lumora_staging -d lumora_staging"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  web-staging:
+    security_opt:
+      - no-new-privileges:true
+    image: ${LUMORA_STAGING_IMAGE:?set LUMORA_STAGING_IMAGE to the approved candidate digest}
+    restart: unless-stopped
+    depends_on:
+      db-staging:
+        condition: service_healthy
+      data-permissions:
+        condition: service_completed_successfully
+    environment:
+      ASPNETCORE_ENVIRONMENT: Staging
+      ConnectionStrings__Lumora: Host=db-staging;Port=5432;Database=lumora_staging;Username=lumora_staging;Password=${STAGING_POSTGRES_PASSWORD};GSS Encryption Mode=Disable
+      Lumora__PublicUrl: http://localhost:8081
+      Lumora__BehindProxy: "false"
+      Lumora__DataPath: /data
+      Lumora__Admin__Email: ${STAGING_ADMIN_EMAIL:-}
+      Lumora__Admin__Password: ${STAGING_ADMIN_PASSWORD:-}
+    ports:
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - lumora-staging-data:/data
+
+  data-permissions:
+    image: ${LUMORA_STAGING_IMAGE:?set LUMORA_STAGING_IMAGE to the approved candidate digest}
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-ec"]
+    command: ["chown -R \"$$APP_UID\" /data"]
+    network_mode: none
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - DAC_READ_SEARCH
+    volumes:
+      - lumora-staging-data:/data
+
+volumes:
+  staging-db-data:
+    name: lumora-staging-local_staging-db-data
+  lumora-staging-data:
+    name: lumora-staging-local_lumora-staging-data

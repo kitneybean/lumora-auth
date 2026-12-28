@@ -69,10 +69,9 @@
             <div class="card-body">
                 <div class="d-flex align-items-center mb-2">
                     <h5 class="card-title mb-0">Почта</h5>
-                    <span class="ms-2 badge @(Site.MailConfigured(Site.Current) ? "text-bg-success" : "text-bg-secondary")">
-                        @(Site.MailConfigured(Site.Current) ? "работает" : "не настроена")
-                    </span>
+                    <span class="ms-2 badge text-bg-secondary">@(Site.MailConfigured(Site.Current) ? "настроена" : "не настроена")</span>
                 </div>
+                <AccountMailHealth Configured="@Site.MailConfigured(Site.Current)" Latest="@Mail.Delivery.Latest" />
                 <p class="small text-body-secondary">
                     Нужна для подтверждения e-mail и «Забыли пароль?». Свой почтовый сервер не обязателен — подойдёт обычный
                     ящик на Яндексе, Mail.ru или Gmail (с «паролем приложения») либо бесплатный сервис рассылок.
@@ -232,7 +231,7 @@
             var password = string.IsNullOrEmpty(newPassword) ? Site.SmtpPassword(Site.Current) : newPassword;
             await Mail.SendTestAsync(s, password, testTo!.Trim());
             await Audit.LogAsync("settings.mail.test", testTo);
-            Show($"Письмо отправлено на {testTo}. Если его нет — проверьте «Спам». Не забудьте сохранить настройки.");
+            Show($"SMTP-сервер принял тест для {testTo}. Проверьте входящие и «Спам». Тест не подтверждает доставку. Не забудьте сохранить настройки.");
         }
         catch (Exception e)
         {

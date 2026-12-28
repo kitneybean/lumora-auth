@@ -11,6 +11,8 @@ namespace Lumora.Auth.Web.Settings;
 /// <summary>Sends account e-mails through the SMTP server configured in the admin panel.</summary>
 public sealed class SmtpEmailSender(SiteSettingsService settings, ILogger<SmtpEmailSender> logger) : IEmailSender<ApplicationUser>
 {
+    public AccountMailMonitor Delivery { get; } = new();
+
     public Task SendConfirmationLinkAsync(ApplicationUser user, string email, string confirmationLink) =>
         SendOrLogAsync(email, "Подтвердите e-mail", Layout(
             "Подтвердите e-mail",
@@ -38,19 +40,12 @@ public sealed class SmtpEmailSender(SiteSettingsService settings, ILogger<SmtpEm
     private async Task SendOrLogAsync(string to, string subject, string html)
     {
         var s = settings.Current;
-        if (!settings.MailConfigured(s))
-        {
-            logger.LogWarning("Mail is not configured: e-mail \"{Subject}\" to {To} was not sent", subject, to);
-            return;
-        }
-        try
-        {
-            await SendAsync(s, settings.SmtpPassword(s), to, subject, html, CancellationToken.None);
-        }
-        catch (Exception e)
-        {
-            logger.LogError(e, "Failed to send \"{Subject}\" to {To}", subject, to);
-        }
+        var outcome = await Delivery.ObserveAsync(settings.MailConfigured(s),
+            () => SendAsync(s, settings.SmtpPassword(s), to, subject, html, CancellationToken.None));
+        if (outcome.State == AccountMailState.NotConfigured)
+            logger.LogWarning("Account mail skipped: SMTP is disabled or incomplete");
+        else if (outcome.State == AccountMailState.Failed)
+            logger.LogError("Account mail dispatch failed ({FailureType}); check SMTP settings and send a test", outcome.FailureType);
     }
 
     private static async Task SendAsync(SiteSettings s, string? password, string to, string subject, string html, CancellationToken ct)
@@ -81,7 +76,11 @@ public sealed class SmtpEmailSender(SiteSettingsService settings, ILogger<SmtpEm
             if (!string.IsNullOrEmpty(s.SmtpUsername))
                 await client.AuthenticateAsync(s.SmtpUsername, password ?? "", ct);
             await client.SendAsync(message, ct);
-            await client.DisconnectAsync(true, ct);
+            // A completed SendAsync means the relay accepted DATA. A failed QUIT
+            // afterwards does not retroactively reject that submission.
+            try { await client.DisconnectAsync(true, ct); }
+            catch (Exception ex) when (ex is IOException or MailKit.ProtocolException
+                or MailKit.ServiceNotConnectedException or OperationCanceledException) { }
         }
         catch (AuthenticationException e)
         {

@@ -39,6 +39,7 @@ public sealed class LumoraAppFactory : WebApplicationFactory<Program>, IAsyncLif
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
+        builder.UseContentRoot(FindWebProjectRoot());
         builder.UseEnvironment("Testing");
         builder.UseSetting("ConnectionStrings:Lumora", _db.GetConnectionString());
         builder.UseSetting("Lumora:DataPath", _dataPath);
@@ -55,6 +56,18 @@ public sealed class LumoraAppFactory : WebApplicationFactory<Program>, IAsyncLif
             services.AddSingleton<Microsoft.AspNetCore.Hosting.IStartupFilter, TestClientIpFilter>();
             services.AddSingleton<Microsoft.AspNetCore.Hosting.IStartupFilter, TestExceptionEndpointFilter>();
         });
+    }
+
+    private static string FindWebProjectRoot()
+    {
+        for (var directory = new DirectoryInfo(Directory.GetCurrentDirectory()); directory is not null; directory = directory.Parent)
+        {
+            var candidate = Path.Combine(directory.FullName, "src", "Lumora.Auth.Web");
+            if (File.Exists(Path.Combine(candidate, "Lumora.Auth.Web.csproj")))
+                return candidate;
+        }
+
+        throw new DirectoryNotFoundException("Could not locate src/Lumora.Auth.Web from the current directory.");
     }
 
     /// <summary>Header that sets the client IP of a test request (TestServer has none).</summary>

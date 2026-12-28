@@ -87,7 +87,7 @@ public sealed class IpRangeSet
         var merged = new List<IpNetwork>();
         foreach (var n in networks.OrderBy(n => n.Start))
         {
-            if (merged.Count > 0 && n.Start <= merged[^1].End + 1 && merged[^1].End != UInt128.MaxValue)
+            if (merged.Count > 0 && (n.Start <= merged[^1].End || n.Start - merged[^1].End == 1))
             {
                 if (n.End > merged[^1].End)
                     merged[^1] = merged[^1] with { End = n.End };
