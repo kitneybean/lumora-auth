@@ -109,6 +109,7 @@ ENV_FILE="$ROOT/.env"
 [[ -f "$COMPOSE_FILE" && ! -L "$COMPOSE_FILE" ]] || { echo "Root-installed production Compose file is missing." >&2; exit 1; }
 [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" && "$(stat -c %s "$ENV_FILE")" -le 65536 ]] \
   || { echo "Production environment file is missing or invalid." >&2; exit 1; }
+/usr/bin/python3 -I "$SCRIPT_ROOT/quote-compose-secrets.py" "$ENV_FILE"
 compose() {
   docker compose --project-directory "$SCRIPT_ROOT" --env-file "$ENV_FILE" \
     -f "$COMPOSE_FILE" -p lumora-auth "$@"

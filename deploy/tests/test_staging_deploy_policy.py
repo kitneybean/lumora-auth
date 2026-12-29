@@ -23,6 +23,7 @@ class DeploymentPolicyTests(unittest.TestCase):
         self.assertIn('previous-image-restored', staging)
         self.assertIn('previous-image-rollback-failed', staging)
         self.assertIn('log_event previous-image-restored "$PREVIOUS_IMAGE"', staging)
+        self.assertIn('"$SCRIPT_ROOT/quote-compose-secrets.py" "$STAGING_ENV_FILE"', staging)
 
     def test_production_and_backup_use_root_installed_compose(self):
         helper = (DEPLOY / "lumora-deploy-helper").read_text(encoding="utf-8")
@@ -36,6 +37,10 @@ class DeploymentPolicyTests(unittest.TestCase):
         self.assertIn('"$SCRIPT_DIR/docker-compose.yml"', helper)
         self.assertIn('install -o root -g root -m 644 "$SOURCE_DIR/docker-compose.yml"', installer)
         self.assertIn('install -o root -g root -m 644 "$SOURCE_DIR/Caddyfile"', installer)
+        self.assertIn('"$SCRIPT_DIR/quote-compose-secrets.py"', helper)
+        self.assertIn('install -o root -g root -m 755 "$SOURCE_DIR/quote-compose-secrets.py"', installer)
+        for script in (promote, backup, restore):
+            self.assertIn('"$SCRIPT_ROOT/quote-compose-secrets.py" "$ENV_FILE"', script)
         self.assertIn('"$SCRIPT_DIR/restore.sh"', helper)
         self.assertIn('"$SCRIPT_DIR/validate-backup-tar.py"', helper)
         self.assertIn('install -o root -g root -m 755 "$SOURCE_DIR/restore.sh"', installer)

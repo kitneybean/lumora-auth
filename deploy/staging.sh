@@ -36,6 +36,7 @@ ROOT="${LUMORA_DEPLOY_ROOT:-$EXPECTED_ROOT}"
 [[ -f "$STAGING_ENV_FILE" && ! -L "$STAGING_ENV_FILE" ]] || { echo "Staging environment file is missing or is a symlink." >&2; exit 1; }
 [[ "$(realpath -e "$STAGING_ENV_FILE")" == "$STAGING_ENV_FILE" ]] || { echo "Staging environment path is not canonical." >&2; exit 1; }
 [[ "$(stat -c %s "$STAGING_ENV_FILE")" -le 65536 ]] || { echo "Staging environment file is too large." >&2; exit 1; }
+/usr/bin/python3 -I "$SCRIPT_ROOT/quote-compose-secrets.py" "$STAGING_ENV_FILE"
 STATE_DIR="${LUMORA_DEPLOY_STATE_DIR:-/var/lib/lumora-deploy}"
 [[ "$STATE_DIR" == "/var/lib/lumora-deploy" && -d "$STATE_DIR" && ! -L "$STATE_DIR" \
   && "$(stat -c %u "$STATE_DIR")" == 0 && "$(stat -c %a "$STATE_DIR")" == 700 ]] \
