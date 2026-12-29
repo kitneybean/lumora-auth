@@ -67,7 +67,7 @@ esac
   || fail "trusted deployment directory is missing or not root-owned"
 [[ "$(stat -c %a "$SCRIPT_DIR")" == 755 ]] || fail "trusted deployment directory permissions must be 755"
 for trusted_file in "$SCRIPT_DIR/staging.sh" "$SCRIPT_DIR/promote.sh" "$SCRIPT_DIR/backup.sh" "$SCRIPT_DIR/restore.sh" \
-  "$SCRIPT_DIR/validate-backup-tar.py" "$SCRIPT_DIR/sanitize-docker-auth.py" "$SCRIPT_DIR/docker-compose.yml" "$SCRIPT_DIR/docker-compose.staging.yml" \
+  "$SCRIPT_DIR/validate-backup-tar.py" "$SCRIPT_DIR/quote-compose-secrets.py" "$SCRIPT_DIR/sanitize-docker-auth.py" "$SCRIPT_DIR/docker-compose.yml" "$SCRIPT_DIR/docker-compose.staging.yml" \
   "$SCRIPT_DIR/Caddyfile" "$DEPLOY_SCRIPT"; do
   [[ -f "$trusted_file" && ! -L "$trusted_file" ]] || fail "trusted deployment script is missing: $trusted_file"
   [[ "$(stat -c %u "$trusted_file")" == 0 ]] || fail "deployment script is not owned by root: $trusted_file"
