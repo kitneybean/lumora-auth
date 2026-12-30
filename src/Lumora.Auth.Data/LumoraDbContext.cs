@@ -104,6 +104,7 @@ public class LumoraDbContext(DbContextOptions<LumoraDbContext> options)
         builder.Entity<AuditEvent>(e =>
         {
             e.HasKey(a => a.Id);
+            e.HasIndex(a => a.SpoolId).IsUnique().HasFilter("\"SpoolId\" IS NOT NULL");
             e.Property(a => a.Action).HasMaxLength(64);
             e.Property(a => a.UserId).HasMaxLength(64);
             e.Property(a => a.UserName).HasMaxLength(256);

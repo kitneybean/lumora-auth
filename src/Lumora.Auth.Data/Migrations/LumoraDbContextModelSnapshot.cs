@@ -152,6 +152,9 @@ namespace Lumora.Auth.Data.Migrations
                         .HasMaxLength(64)
                         .HasColumnType("character varying(64)");
 
+                    b.Property<Guid?>("SpoolId")
+                        .HasColumnType("uuid");
+
                     b.Property<bool>("Success")
                         .HasColumnType("boolean");
 
@@ -170,6 +173,10 @@ namespace Lumora.Auth.Data.Migrations
                     b.HasIndex("At");
 
                     b.HasIndex("Ip");
+
+                    b.HasIndex("SpoolId")
+                        .IsUnique()
+                        .HasFilter("\"SpoolId\" IS NOT NULL");
 
                     b.ToTable("AuditEvents");
                 });
