@@ -31,4 +31,6 @@ public sealed class LumoraPaths
     public string Temp => Path.Combine(Root, "tmp");
 
     public string AuthlibInjector => Path.Combine(Root, "authlib-injector");
+
+    public string AuditSpool => Path.Combine(Root, "audit-spool");
 }

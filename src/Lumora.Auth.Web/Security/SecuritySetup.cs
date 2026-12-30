@@ -26,6 +26,7 @@ public static class SecuritySetup
     public static IServiceCollection AddLumoraSecurity(this IServiceCollection services, IConfiguration config)
     {
         services.AddSingleton<AuditService>();
+        services.AddSingleton(sp => new AuditSpool(sp.GetRequiredService<LumoraPaths>()));
         services.AddHostedService(sp => sp.GetRequiredService<AuditService>());
         services.AddSingleton<IpGuard>();
         services.AddSingleton<AutoBanService>();

@@ -36,6 +36,9 @@ public class AuditEvent
 {
     public long Id { get; set; }
 
+    /// <summary>Stable identity for idempotent replay from the local durable audit spool.</summary>
+    public Guid? SpoolId { get; set; }
+
     public DateTimeOffset At { get; set; } = DateTimeOffset.UtcNow;
 
     /// <summary>Short machine-readable action, e.g. "login.site", "admin.build.publish", "ip.ban".</summary>
